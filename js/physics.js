@@ -161,22 +161,22 @@ export class LottoPhysicsEngine {
     const rHoriz = Math.hypot(x, z);
     const vMax = this.params.blowerSpeedMs * this.blowerPower;
 
-    // 1. Central upward blower jet from bottom (y = -DRUM_RADIUS_M)
-    const jetWidth = 0.115;
+    // 1. Central upward blower jet from bottom (y = -DRUM_RADIUS_M) - punches balls to top dome
+    const jetWidth = 0.095;
     const jetProfile = Math.exp(-(rHoriz * rHoriz) / (2 * jetWidth * jetWidth));
     const heightNorm = (y + DRUM_RADIUS_M) / (2 * DRUM_RADIUS_M);
-    let vy = vMax * jetProfile * (1.35 - 0.35 * heightNorm);
+    let vy = vMax * jetProfile * (1.75 - 0.55 * heightNorm);
 
-    // 2. Toroidal recirculation: gentle downward return near outer wall
+    // 2. Strong toroidal recirculation: balls drop along outer wall back to bottom nozzle
     const radialNorm = Math.min(1, rHoriz / DRUM_RADIUS_M);
-    const outerFactor = Math.max(0, (rHoriz - 0.09) / (DRUM_RADIUS_M - 0.09));
-    vy -= vMax * 0.22 * outerFactor;
+    const outerFactor = Math.max(0, (rHoriz - 0.085) / (DRUM_RADIUS_M - 0.085));
+    vy -= vMax * 0.58 * outerFactor;
 
     let vr = 0;
-    if (y < -0.04) {
-      vr = -vMax * 0.50 * ((-y - 0.04) / DRUM_RADIUS_M);
-    } else if (y > 0.04 && (!this.valveOpen || y < 0.13)) {
-      vr = vMax * 0.26 * ((y - 0.04) / DRUM_RADIUS_M);
+    if (y < -0.03) {
+      vr = -vMax * 0.65 * ((-y - 0.03) / DRUM_RADIUS_M);
+    } else if (y > 0.05 && (!this.valveOpen || y < 0.14)) {
+      vr = vMax * 0.42 * ((y - 0.05) / DRUM_RADIUS_M);
     }
 
     let vx = 0;
@@ -184,18 +184,17 @@ export class LottoPhysicsEngine {
     if (rHoriz > 1e-5) {
       const rx = x / rHoriz;
       const rz = z / rHoriz;
-      // Azimuthal swirl around Y axis (tapers near open top suction so balls can center into tube)
       const swirlDamp = this.valveOpen && y > 0.06 ? 0.15 : 1.0;
-      const swirl = vMax * 0.22 * (0.3 + 0.7 * radialNorm) * swirlDamp;
+      const swirl = vMax * 0.16 * (0.3 + 0.7 * radialNorm) * swirlDamp;
       vx = vr * rx - swirl * rz;
       vz = vr * rz + swirl * rx;
     }
 
-    // 3. Time-varying 3D eddy perturbation
-    const eddy = vMax * 0.22 * this.params.turbulenceGain;
+    // 3. Time-varying 3D eddy perturbation (stronger vertical mixing)
+    const eddy = vMax * 0.30 * this.params.turbulenceGain;
     vx += eddy * Math.sin(y * 16 + t * 3.4);
     vz += eddy * Math.cos(x * 16 - t * 3.9);
-    vy += eddy * 0.5 * Math.sin((x + z) * 14 + t * 4.5);
+    vy += eddy * 1.15 * Math.sin((x + z) * 14 + t * 4.5);
 
     // 4. Top extraction tube suction when valve is open (exceeds ~8.1 m/s terminal velocity)
     if (this.valveOpen) {
