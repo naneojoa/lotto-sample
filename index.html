@@ -3,20 +3,28 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>한국 로또 6/45 물리 추첨 시뮬레이터 &amp; 통계 분석</title>
+  <title>한국 로또 6/45 3D 물리 추첨 시뮬레이터 &amp; 500~1254회(755회) 통계 분석</title>
   <link rel="stylesheet" href="./styles.css" />
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "https://unpkg.com/three@0.170.0/build/three.module.js",
+        "three/addons/": "https://unpkg.com/three@0.170.0/examples/jsm/"
+      }
+    }
+  </script>
 </head>
 <body>
   <header class="app-header">
     <div class="brand">
-      <span class="badge-live">2D PHYSICS SIM</span>
+      <span class="badge-live">3D PHYSICS SIM</span>
       <h1>한국식 로또 6/45 추첨기</h1>
-      <p class="subtitle">공기역학 · 열역학 · 터뷸런스(난류) 기반 순수 물리 추첨 &amp; 500회~최신 이력 분석</p>
+      <p class="subtitle">3D 공기역학 · 열역학 · 난류 근사 모델 기반 추첨 시뮬레이터 &amp; 500~1254회(755회) 공식 통계 분석</p>
     </div>
     <div class="header-actions">
-      <div class="speed-group" title="방송 템포 배속">
+      <div class="speed-group" title="고정 타임스텝 기반 배속">
         <span>템포:</span>
-        <button class="btn-chip active" data-speed="1">1x (실제 방송)</button>
+        <button class="btn-chip active" data-speed="1">1x (기준)</button>
         <button class="btn-chip" data-speed="2">2x</button>
         <button class="btn-chip" data-speed="5">5x</button>
       </div>
@@ -34,15 +42,18 @@
       </div>
 
       <div class="canvas-wrapper">
-        <canvas id="lotto-canvas" width="640" height="630"></canvas>
+        <div id="lotto-3d-container" style="width:100%; height:600px;"></div>
+        <div class="orbit-hint">마우스 드래그: 3D 회전 · 휠: 줌</div>
 
         <!-- Real-time Physics Telemetry HUD -->
         <div class="telemetry-hud">
           <div class="hud-title">실시간 유체/열역학 HUD</div>
           <div class="hud-row"><span>공기 밀도 (ρ)</span><strong id="hud-rho">1.196 kg/m³</strong></div>
-          <div class="hud-row"><span>동점성계수 (μ)</span><strong id="hud-mu">1.82e-5 Pa·s</strong></div>
+          <div class="hud-row"><span>동적 점성계수 (μ)</span><strong id="hud-mu">1.82e-5 Pa·s</strong></div>
+          <div class="hud-row"><span>동점성계수 (ν=μ/ρ)</span><strong id="hud-nu">1.52e-5 m²/s</strong></div>
           <div class="hud-row"><span>레이놀즈 수 (Re)</span><strong id="hud-re">0</strong></div>
-          <div class="hud-row"><span>난류 강도 (I)</span><strong id="hud-turb">0.0%</strong></div>
+          <div class="hud-row"><span>최대 국소 마하수 (Ma)</span><strong id="hud-ma">0.000</strong></div>
+          <div class="hud-row"><span>3D 난류 지표 (I_3D)</span><strong id="hud-turb">0.0%</strong></div>
           <div class="hud-row"><span>평균 공 속도</span><strong id="hud-speed">0.00 m/s</strong></div>
         </div>
       </div>
@@ -99,59 +110,98 @@
       </details>
     </section>
 
-    <!-- Right Column: Analytics, Optimal Numbers, History, Physics Specs -->
+    <!-- Right Column: Real 500..1254-Draw Analytics, Candidate Explorer, History, Physics Specs -->
     <section class="side-panel card">
       <nav class="tabs">
-        <button class="tab-btn active" data-tab="tab-optimal">최적안 &amp; 통계</button>
+        <button class="tab-btn active" data-tab="tab-optimal">500~1254회 통계 &amp; 조합 탐색</button>
         <button class="tab-btn" data-tab="tab-history">추첨 이력</button>
         <button class="tab-btn" data-tab="tab-physics">물리 모델</button>
       </nav>
 
-      <!-- Tab 1: Optimal Candidates & Historical Stats -->
+      <!-- Tab 1: Historical Stats & Candidate Explorer -->
       <div id="tab-optimal" class="tab-content active">
         <div class="dataset-bar">
           <div>
-            <strong id="dataset-summary">500회 ~ 1150회 (651회분)</strong>
-            <span id="dataset-source-badge" class="badge-sample">샘플 데이터</span>
+            <strong id="dataset-summary">공식 데이터 미수집 (0 / 755회)</strong>
+            <span id="dataset-source-badge" class="badge-sample">미수집</span>
+            <div id="dataset-meta" class="meta-tag">출처: - · 수집시각: -</div>
           </div>
           <div class="dataset-actions">
+            <select id="range-preset" class="select-small" title="분석 범위 선택">
+              <option value="500-1254">500~1254회 (755회 기본)</option>
+              <option value="755-1254">755~1254회 (최근 500회 비교)</option>
+            </select>
             <label class="btn-small file-btn">
-              CSV 업로드
-              <input type="file" id="csv-upload" accept=".csv,.txt" hidden />
+              CSV / JSON 업로드
+              <input type="file" id="data-upload" accept=".csv,.txt,.json" hidden />
             </label>
-            <button id="btn-api-sync" class="btn-small" title="Vercel 배포 환경에서 최신 회차 동기화">API 동기화</button>
+            <button id="btn-api-sync" class="btn-small" title="Vercel 배포 환경에서 500~1254회 누락 회차 동기화">API 동기화</button>
           </div>
         </div>
 
         <div class="notice-box">
-          <strong>통계적 안내:</strong> 실제 로또는 독립 시행이므로 과거 이력이 물리적 당첨 확률을 직접 높이지는 않습니다. 본 분석은 500회~최신 1·2등(보너스) 출현 빈도와 균형 지표를 바탕으로 참고용 <strong>최적 후보 조합</strong>을 도출합니다.
+          <strong>통계적 유의사항:</strong>
+          매 회차는 독립 시행입니다. 500~1254회(755회) 표본은 과거 경험 비율의 <strong>표본오차를 줄여줄 뿐</strong> 다음 회차 예측 우위를 제공하지 않습니다.
+          이론 확률: 본번호 포함 <code>6/45 (13.33%)</code> · 보너스 <code>1/45 (2.22%)</code> · 특정 6개 조합 <code>1/8,145,060</code>.
+          Wilson 95% 신뢰구간은 다음 회차 예측구간이 아닙니다.
         </div>
 
         <div class="sub-header">
-          <h3>이력 기반 최적안 추천 조합 (Top 5)</h3>
-          <button id="btn-regen-optimal" class="btn-small">↻ 조합 다시 도출</button>
+          <h3>6개 번호 조합 탐색기 (보너스 제외)</h3>
+          <div class="explorer-controls">
+            <select id="gen-mode" class="select-small">
+              <option value="uniform">균등 무작위 (1/45 동일)</option>
+              <option value="empirical">경험 슬롯 비중 비복원 가중</option>
+            </select>
+            <label class="chk-inline">
+              <input type="checkbox" id="gen-filter" checked />
+              균형 필터
+            </label>
+            <button id="btn-regen-optimal" class="btn-small">↻ 조합 생성</button>
+          </div>
         </div>
         <div id="optimal-list" class="optimal-list"></div>
+        <div id="optimal-failures" class="failure-box" hidden></div>
 
         <div class="stats-summary-grid">
-          <div class="stat-box"><span>평균 번호 합계</span><strong id="stat-avg-sum">-</strong></div>
-          <div class="stat-box"><span>평균 홀수 비율</span><strong id="stat-avg-odd">-</strong></div>
-          <div class="stat-box"><span>회당 연속번호</span><strong id="stat-avg-consec">-</strong></div>
+          <div class="stat-box"><span>평균 합계 (이론 138.0)</span><strong id="stat-avg-sum">-</strong></div>
+          <div class="stat-box"><span>평균 홀수율 (이론 51.11%)</span><strong id="stat-avg-odd">-</strong></div>
+          <div class="stat-box"><span>평균 고번호율 23~45 (51.11%)</span><strong id="stat-avg-high">-</strong></div>
+          <div class="stat-box"><span>연속수 쌍/회 (이론 0.67)</span><strong id="stat-avg-consec">-</strong></div>
         </div>
 
-        <h3 class="mt-12">1~45번 출현 빈도 분포 (1등 + 보너스)</h3>
+        <h3 class="mt-12">1~45번 경험 비율 분포 (본번호 cₙ/N vs 슬롯비중 cₙ/6N vs 보너스 bₙ/N)</h3>
         <canvas id="freq-chart" width="520" height="170"></canvas>
+        <div id="ratio-sums-check" class="meta-tag mt-6"></div>
 
         <div class="hot-cold-grid">
           <div>
-            <h4>최다 출현 (Hot 10)</h4>
+            <h4>본번호 최다 출현 (상위 10)</h4>
             <div id="hot-list" class="mini-balls"></div>
           </div>
           <div>
-            <h4>장기 미출현 (Cold 10)</h4>
+            <h4>본번호 최소 출현 (하위 10)</h4>
             <div id="cold-list" class="mini-balls"></div>
           </div>
         </div>
+
+        <details class="mt-12">
+          <summary class="meta-tag" style="cursor:pointer;">번호별 경험 비율 및 95% 신뢰구간 상세 표 (1~45)</summary>
+          <div class="table-wrap">
+            <table class="stats-table">
+              <thead>
+                <tr>
+                  <th>번호</th>
+                  <th>본번호(cₙ)</th>
+                  <th>회당포함(cₙ/N · Wilson 95% CI)</th>
+                  <th>슬롯비중(cₙ/6N)</th>
+                  <th>보너스(bₙ/N)</th>
+                </tr>
+              </thead>
+              <tbody id="stats-table-body"></tbody>
+            </table>
+          </div>
+        </details>
       </div>
 
       <!-- Tab 2: History (Simulated + Official Dataset) -->
@@ -165,29 +215,32 @@
         </div>
 
         <div class="sub-header mt-16">
-          <h3>과거 회차 데이터셋 (최근 30회 미리보기)</h3>
+          <h3>수집/업로드된 공식 회차 (최근 30회 미리보기)</h3>
         </div>
         <div id="official-history-list" class="history-list compact"></div>
       </div>
 
       <!-- Tab 3: Physics Equations Reference -->
       <div id="tab-physics" class="tab-content">
-        <h3>적용된 물리 엔진 공식</h3>
+        <h3>적용된 2D 물리 근사 모델 공식</h3>
+        <div class="notice-box">
+          본 시뮬레이터는 3차원 실제 추첨기의 거동을 2차원 평면·해석적 와류장으로 근사한 모델입니다. 실제 추첨기 하드웨어의 물리적 편향이나 방송 결과를 그대로 재현하지 않습니다.
+        </div>
         <div class="formula-card">
           <h4>1. 열역학 (Thermodynamics)</h4>
           <p><strong>이상기체 상태방정식:</strong> <code>ρ = P / (R_specific · T)</code><br />온도(T)와 기압(P)에 따라 공기 밀도(ρ)를 실시간 산출합니다.</p>
-          <p><strong>서덜랜드(Sutherland) 점성 공식:</strong> <code>μ(T) = μ₀ · (T/T₀)^(3/2) · (T₀+S)/(T+S)</code><br />온도에 따른 공기 동점성계수(μ) 변화를 반영합니다.</p>
+          <p><strong>서덜랜드(Sutherland) 점성 공식:</strong> <code>μ(T) = μ₀ · (T/T₀)^(3/2) · (T₀+S)/(T+S)</code><br />동적 점성계수(μ, Pa·s)와 동점성계수(<code>ν = μ / ρ</code>, m²/s)를 구분하여 계산합니다.</p>
         </div>
         <div class="formula-card">
           <h4>2. 공기역학 (Aerodynamics)</h4>
-          <p><strong>항력 (Drag Force):</strong> <code>F_d = ½ · ρ · |v_rel| · C_d · A · v_rel</code><br />구형 공(C_d = 0.47, 직경 ~38.75mm)이 송풍 기류로부터 받는 추진력/저항력을 계산합니다.</p>
-          <p><strong>마그누스 양력 (Magnus Effect):</strong> <code>F_m = C_m · ρ · r³ · (ω × v_rel)</code><br />충돌로 발생한 공의 자전(ω)이 기류를 만나 횡방향 곡선 힘을 생성합니다.</p>
+          <p><strong>항력 (Drag Force):</strong> <code>F_d = ½ · ρ · |v_rel| · C_d · A · v_rel</code><br />구형 공(C_d = 0.47, 직경 ~38.75mm)이 송풍 기류로부터 받는 힘을 계산합니다.</p>
+          <p><strong>마그누스 양력 (Magnus Effect):</strong> <code>F_m = C_m · ρ · r³ · (ω × v_rel)</code></p>
           <p><strong>부력 보정 중력:</strong> <code>F_g = (m - ρ · V_ball) · g</code></p>
         </div>
         <div class="formula-card">
-          <h4>3. 터뷸런스 / 난류 (Turbulence)</h4>
-          <p><strong>레이놀즈 수:</strong> <code>Re = (ρ · v · D) / μ</code><br />추첨기 내부는 Re ≈ 10⁴ 이상의 난류 영역입니다.</p>
-          <p><strong>와류(Eddy) + Ornstein-Uhlenbeck 난류:</strong> 다중 스케일 회전 와류 유동장과 시간 상관 확률적 난류 속도 변동(u')을 결합해 데드존 없는 불규칙 교반을 구현합니다.</p>
+          <h4>3. 터뷸런스 / 난류 &amp; 고정 타임스텝</h4>
+          <p><strong>레이놀즈 수:</strong> <code>Re = (v · D) / ν</code> (추첨기 내부는 Re ≈ 10⁴ 이상 난류 영역)</p>
+          <p><strong>고정 타임스텝(1/120s):</strong> 상태 머신과 물리 적분이 동일한 시뮬레이션 시간으로 전진하여 1x/2x/5x 배속 시에도 물리 거동 일관성을 유지합니다.</p>
         </div>
       </div>
     </section>

@@ -1,26 +1,37 @@
 /**
- * 2D Venus-Style Lotto 6/45 Physics Engine
- * Implements:
- * - Thermodynamics: Ideal Gas Law (air density) & Sutherland's Law (dynamic viscosity)
- * - Aerodynamics: Quadratic Drag Force, Magnus Lift Force, Buoyancy, Gravity
- * - Turbulence: Reynolds Number calculation, 2D Curl Vortex Eddies & Ornstein-Uhlenbeck velocity fluctuations
- * - Rigid-Body Collisions: Elastic ball-ball & ball-wall impulses with tangential spin coupling
+ * 3D Venus-Style Lotto 6/45 Physics Approximation Engine (Pure SI Units: m, kg, s, K, Pa)
+ *
+ * Implemented Models:
+ * 1. Geometry (+10% ball ratio): r = 0.0213 m (D = 42.6 mm), R_drum = 0.256 m (D = 512 mm),
+ *    45-ball solid volume fraction = 45*(r/R)^3 ≈ 2.60% (realistic Venus lower-bowl fill).
+ *    Pre-drop 5x3x3 3D rack with 0.048 m spacing (> 2*r = 0.0426 m -> zero initial overlap).
+ * 2. Thermodynamics: Ideal gas density rho = P/(Ra*T), Sutherland viscosity (NASA constants:
+ *    T0=273.15K, mu0=1.716e-5 Pa*s, S=111K), kinematic viscosity nu = mu/rho.
+ * 3. Low-Mach Check: Speed of sound a = sqrt(gamma*Ra*T), local Ma = |u_max|/a (< 0.3 incompressible).
+ * 4. 3D Aerodynamics: Schiller-Naumann sphere drag Cd(Re_p) on 3D relative velocity w = u_air - v_ball,
+ *    3D Magnus lift approximation ~ Cm * rho * r^3 * (omega x w), buoyancy-corrected gravity (m - rho*V)*g.
+ * 5. 3D Turbulence: Exact Gaussian Ornstein-Uhlenbeck velocity fluctuation (Box-Muller N(0,1))
+ *    in (x, y, z) + 3D axisymmetric toroidal swirl + azimuthal circulation.
+ * 6. 3D Rigid-Body Collisions: Sphere-sphere & sphere-drum elastic impulses with 3D tangential spin coupling.
+ *
+ * Deferred / Uncalibrated:
+ * - Full 3D Navier-Stokes CFD, orifice Cq(t), duct Darcy friction, and hardware-measured Cm/restitution.
  */
 
-export const BALL_RADIUS_PX = 15.5;
-export const PX_TO_M = 0.00125; // 1 px = 1.25 mm -> ball diameter ~38.75 mm
-export const BALL_MASS_KG = 0.0027; // ~2.7 g standard lotto ball
-export const DRAG_COEFF = 0.47; // sphere Cd
-export const MAGNUS_COEFF = 0.25;
+export const BALL_RADIUS_M = 0.0213;    // +10% vs previous 0.019375 m (D = 42.6 mm)
+export const BALL_MASS_KG = 0.0027;     // Model assumption (~2.7 g)
+export const DRUM_RADIUS_M = 0.256;     // D = 512 mm -> 45-ball volume fraction ≈ 2.60%
+export const TUBE_RADIUS_M = 0.028;     // Inner diameter 56 mm (> 42.6 mm ball)
+export const TUBE_MOUTH_Y = DRUM_RADIUS_M - 0.012; // 0.244 m
+export const TUBE_TOP_Y = 0.47;         // Top of extraction tube (m)
+export const RACK_SPACING_M = 0.048;    // > 2 * BALL_RADIUS_M (0.0426 m) -> zero overlap
+
+export const MAGNUS_COEFF = 0.25;       // Uncalibrated approximation
 export const RESTITUTION = 0.86;
 export const WALL_RESTITUTION = 0.82;
-export const GRAVITY = 9.81; // m/s^2
-
-export const DRUM_CENTER = { x: 320, y: 400 };
-export const DRUM_RADIUS_PX = 205;
-export const TUBE_HALF_WIDTH = 20;
-export const TUBE_MOUTH_Y = DRUM_CENTER.y - DRUM_RADIUS_PX + 8; // ~203
-export const TUBE_TOP_Y = 58;
+export const GRAVITY = 9.81;            // m/s^2 (+y is up, gravity acts in -y)
+export const GAMMA_AIR = 1.4;
+export const R_AIR = 287.05;            // J/(kg*K)
 
 export function getBallColor(num) {
   if (num <= 10) return { main: '#fbc400', highlight: '#fff3a1', shadow: '#b38600', text: '#1a1a1a' };
@@ -30,33 +41,47 @@ export function getBallColor(num) {
   return { main: '#b0d840', highlight: '#e6f7b2', shadow: '#678a0c', text: '#141e00' };
 }
 
+export function sphereDragCoeff(reP) {
+  if (reP <= 1e-4) return 0;
+  return (24 / reP) * (1 + 0.15 * Math.pow(reP, 0.687)) + 0.42 / (1 + 42500 * Math.pow(reP, -1.16));
+}
+
+function gaussianRandom(rng) {
+  const u1 = Math.max(1e-12, rng());
+  const u2 = rng();
+  return Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+}
+
 export class LottoPhysicsEngine {
-  constructor() {
+  constructor(rng = Math.random) {
+    this.rng = rng;
     this.balls = [];
     this.extractedBalls = [];
 
-    // Thermodynamic & Aerodynamic parameters
     this.params = {
-      temperatureC: 22.0,     // Ambient temperature (°C)
-      pressureHpa: 1013.25,   // Atmospheric pressure (hPa)
-      blowerSpeedMs: 18.5,    // Nozzle air jet speed (m/s)
-      turbulenceGain: 1.0,    // Multiplier for turbulent eddies
+      temperatureC: 22.0,     // °C
+      pressureHpa: 1013.25,   // hPa
+      blowerSpeedMs: 18.5,    // m/s
+      turbulenceGain: 1.0,    // OU sigma multiplier
     };
 
-    // Live telemetry for HUD
     this.telemetry = {
       airDensity: 1.196,
-      viscosity: 1.825e-5,
-      reynoldsNumber: 48000,
-      turbulenceIntensity: 0.041,
+      dynamicViscosity: 1.823e-5,   // mu (Pa*s)
+      kinematicViscosity: 1.524e-5, // nu = mu/rho (m^2/s)
+      speedOfSound: 344.4,
+      machNumber: 0,
+      reynoldsNumber: 0,
+      turbulenceIntensity3D: 0,     // 3D RMS fluctuation / U_ref
       avgBallSpeedMs: 0,
+      volumeFractionPct: (45 * Math.pow(BALL_RADIUS_M / DRUM_RADIUS_M, 3)) * 100,
     };
 
     this.time = 0;
-    this.gateOpen = false;       // Pre-drop rack trapdoor
-    this.valveOpen = false;      // Top extraction tube valve
-    this.blowerPower = 0;        // 0.0 to 1.0 smooth ramp
-    this.suctionTimer = 0;       // Tracks how long valve has been open for current ball
+    this.gateOpen = false;
+    this.valveOpen = false;
+    this.blowerPower = 0;
+    this.suctionTimer = 0;
 
     this.resetBalls();
   }
@@ -69,132 +94,131 @@ export class LottoPhysicsEngine {
     this.blowerPower = 0;
     this.suctionTimer = 0;
 
-    // Arrange 45 balls in 5 vertical pre-drop tubes (9 balls each) above the drum
-    const cols = 5;
-    const rows = 9;
-    const colSpacing = 38;
-    const rowSpacing = 18;
-    const startX = DRUM_CENTER.x - ((cols - 1) * colSpacing) / 2;
-    const startY = 30;
+    // 5 (X) x 3 (Z) x 3 (Y) = 45 balls in a non-overlapping 3D pre-drop rack above drum
+    const colsX = 5;
+    const colsZ = 3;
+    const startX = -((colsX - 1) * RACK_SPACING_M) / 2;
+    const startZ = -((colsZ - 1) * RACK_SPACING_M) / 2;
+    const startY = DRUM_RADIUS_M + 0.045;
 
     for (let i = 0; i < 45; i++) {
-      const col = i % cols;
-      const row = Math.floor(i / cols);
+      const ix = i % colsX;
+      const iz = Math.floor(i / colsX) % colsZ;
+      const iy = Math.floor(i / (colsX * colsZ));
       const num = i + 1;
+
       this.balls.push({
         num,
-        x: startX + col * colSpacing,
-        y: startY + row * rowSpacing,
-        vx: 0, // px/s
+        x: startX + ix * RACK_SPACING_M,
+        y: startY + iy * RACK_SPACING_M,
+        z: startZ + iz * RACK_SPACING_M,
+        vx: 0,
         vy: 0,
-        omega: (Math.random() - 0.5) * 4, // rad/s
-        angle: Math.random() * Math.PI * 2,
+        vz: 0,
+        wx: (this.rng() - 0.5) * 4,
+        wy: (this.rng() - 0.5) * 4,
+        wz: (this.rng() - 0.5) * 4,
         inDrum: false,
         inTube: false,
         extracted: false,
-        ouX: 0, // Ornstein-Uhlenbeck turbulent velocity fluctuation (m/s)
-        ouY: 0,
+        ouVelX: 0,
+        ouVelY: 0,
+        ouVelZ: 0,
         colors: getBallColor(num),
       });
     }
   }
 
-  /**
-   * Compute thermodynamic properties of air:
-   * - Ideal Gas Law: rho = P / (R_specific * T)
-   * - Sutherland's Law: mu(T) = mu0 * (T/T0)^(3/2) * (T0 + S) / (T + S)
-   */
   computeThermodynamics() {
-    const T = this.params.temperatureC + 273.15; // Kelvin
-    const P = this.params.pressureHpa * 100;     // Pascals
-    const R_specific = 287.058;                  // J/(kg·K) for dry air
+    const T = this.params.temperatureC + 273.15;
+    const P = this.params.pressureHpa * 100;
+    const rho = P / (R_AIR * T);
 
-    const rho = P / (R_specific * T);
-
-    const T0 = 291.15;
-    const mu0 = 1.827e-5;
-    const S = 120.0;
+    // NASA Sutherland's Law constants for air
+    const T0 = 273.15;
+    const mu0 = 1.716e-5;
+    const S = 111.0;
     const mu = mu0 * Math.pow(T / T0, 1.5) * ((T0 + S) / (T + S));
+    const nu = mu / rho;
+    const speedOfSound = Math.sqrt(GAMMA_AIR * R_AIR * T);
 
     this.telemetry.airDensity = rho;
-    this.telemetry.viscosity = mu;
-    return { rho, mu };
+    this.telemetry.dynamicViscosity = mu;
+    this.telemetry.kinematicViscosity = nu;
+    this.telemetry.speedOfSound = speedOfSound;
+    return { rho, mu, nu, speedOfSound };
   }
 
   /**
-   * Compute 2D aerodynamic velocity field v_air(x, y, t) in m/s
-   * Combines:
-   * 1. Bottom upward blower jet
-   * 2. Dual counter-rotating recirculation vortices inside the drum
-   * 3. Multi-scale curl-like turbulence eddies
-   * 4. Top extraction tube suction when valveOpen is true
+   * 3D Axisymmetric Toroidal + Azimuthal Swirl Air Velocity Field (m/s)
+   * +y is upward, -y is downward toward bottom blower nozzle.
    */
-  getAirVelocityMs(x, y, t) {
+  getAirVelocityMs(x, y, z, t) {
     if (this.blowerPower <= 0.01) {
-      return { vx: 0, vy: 0 };
+      return { vx: 0, vy: 0, vz: 0 };
     }
 
-    const dx = x - DRUM_CENTER.x;
-    const dy = y - DRUM_CENTER.y;
-    const r = Math.hypot(dx, dy);
+    const rHoriz = Math.hypot(x, z);
     const vMax = this.params.blowerSpeedMs * this.blowerPower;
 
-    let vx = 0;
-    let vy = 0;
+    // 1. Central upward blower jet from bottom (y = -DRUM_RADIUS_M)
+    const jetWidth = 0.085;
+    const jetProfile = Math.exp(-(rHoriz * rHoriz) / (2 * jetWidth * jetWidth));
+    const heightNorm = (y + DRUM_RADIUS_M) / (2 * DRUM_RADIUS_M);
+    let vy = vMax * jetProfile * (1.15 - 0.55 * heightNorm);
 
-    // 1. Bottom central upward jet (strongest near x=0, bottom half)
-    const jetWidth = 68;
-    const jetProfile = Math.exp(-(dx * dx) / (2 * jetWidth * jetWidth));
-    const heightFactor = Math.max(0.25, 1.0 - (DRUM_CENTER.y + DRUM_RADIUS_PX - y) / (DRUM_RADIUS_PX * 2.2));
-    vy -= vMax * jetProfile * (0.65 + 0.55 * heightFactor);
+    // 2. Toroidal recirculation: outward at top, downward along outer wall, inward at bottom
+    const radialNorm = Math.min(1, rHoriz / DRUM_RADIUS_M);
+    const outerFactor = Math.max(0, (rHoriz - 0.06) / (DRUM_RADIUS_M - 0.06));
+    vy -= vMax * 0.46 * outerFactor;
 
-    // 2. Dual toroidal-like 2D recirculation (pushes outward at top, downward along side walls, inward at bottom)
-    const normR = Math.min(1, r / DRUM_RADIUS_PX);
-    const swirlSign = dx >= 0 ? 1 : -1;
-    // Tangential circulation pushing side balls down and back to center jet
-    const sideFactor = Math.max(0, (Math.abs(dx) - 45) / (DRUM_RADIUS_PX - 45));
-    vy += vMax * 0.48 * sideFactor;
-    if (dy > 40) {
-      // Bottom inward sweep toward nozzle
-      vx -= swirlSign * vMax * 0.52 * ((dy - 40) / DRUM_RADIUS_PX);
-    } else if (dy < -40) {
-      // Top outward spread away from center unless sucked
-      vx += swirlSign * vMax * 0.30 * ((-dy - 40) / DRUM_RADIUS_PX);
+    let vr = 0;
+    if (y < -0.04) {
+      vr = -vMax * 0.50 * ((-y - 0.04) / DRUM_RADIUS_M);
+    } else if (y > 0.04) {
+      vr = vMax * 0.32 * ((y - 0.04) / DRUM_RADIUS_M);
     }
 
-    // 3. Time-varying turbulent vortex eddies (curl-like spatial waves)
-    const turbScale = 0.022;
-    const turbSpeed = 3.2;
-    const eddyStrength = vMax * 0.28 * this.params.turbulenceGain * (0.4 + 0.6 * normR);
-    vx += eddyStrength * (Math.sin(y * turbScale + t * turbSpeed) + 0.5 * Math.cos((x + y) * 0.035 - t * 4.7));
-    vy += eddyStrength * (Math.cos(x * turbScale - t * turbSpeed * 1.1) + 0.5 * Math.sin((x - y) * 0.035 + t * 5.1));
+    let vx = 0;
+    let vz = 0;
+    if (rHoriz > 1e-5) {
+      const rx = x / rHoriz;
+      const rz = z / rHoriz;
+      // Azimuthal swirl around Y axis for realistic 3D mixing
+      const swirl = vMax * 0.35 * (0.3 + 0.7 * radialNorm);
+      vx = vr * rx - swirl * rz;
+      vz = vr * rz + swirl * rx;
+    }
 
-    // 4. Top extraction suction when valve is open
+    // 3. Time-varying 3D eddy perturbation
+    const eddy = vMax * 0.22 * this.params.turbulenceGain;
+    vx += eddy * Math.sin(y * 16 + t * 3.4);
+    vz += eddy * Math.cos(x * 16 - t * 3.9);
+    vy += eddy * 0.5 * Math.sin((x + z) * 14 + t * 4.5);
+
+    // 4. Top extraction tube suction when valve is open
     if (this.valveOpen) {
-      const distToMouth = Math.hypot(dx, y - TUBE_MOUTH_Y);
-      const suctionRange = 110 + Math.min(120, this.suctionTimer * 28);
-      if (distToMouth < suctionRange) {
-        const pull = (1 - distToMouth / suctionRange) * (10 + Math.min(14, this.suctionTimer * 2.5));
-        const angle = Math.atan2(TUBE_MOUTH_Y - 12 - y, DRUM_CENTER.x - x);
-        vx += Math.cos(angle) * pull;
-        vy += Math.sin(angle) * pull;
+      const dx = -x;
+      const dy = TUBE_MOUTH_Y + 0.015 - y;
+      const dz = -z;
+      const dist = Math.hypot(dx, dy, dz);
+      const suctionRange = 0.14 + Math.min(0.14, this.suctionTimer * 0.035);
+      if (dist < suctionRange && dist > 1e-5) {
+        const pull = (1 - dist / suctionRange) * (10 + Math.min(12, this.suctionTimer * 2.5));
+        vx += (dx / dist) * pull;
+        vy += (dy / dist) * pull;
+        vz += (dz / dist) * pull;
       }
     }
 
-    return { vx, vy };
+    return { vx, vy, vz };
   }
 
-  step(dtRaw, onBallExtracted) {
-    // Clamp dt to prevent physics explosion when tab is backgrounded
-    const dt = Math.min(dtRaw, 0.033);
-    const subSteps = 3;
-    const subDt = dt / subSteps;
-
-    const { rho, mu } = this.computeThermodynamics();
-    const ballRadiusM = BALL_RADIUS_PX * PX_TO_M;
-    const ballAreaM2 = Math.PI * ballRadiusM * ballRadiusM;
-    const ballVolM3 = (4 / 3) * Math.PI * Math.pow(ballRadiusM, 3);
-    const ballDiameterM = 2 * ballRadiusM;
+  step(dt, onBallExtracted) {
+    const { rho, mu, speedOfSound } = this.computeThermodynamics();
+    const ballArea = Math.PI * BALL_RADIUS_M * BALL_RADIUS_M;
+    const ballVol = (4 / 3) * Math.PI * Math.pow(BALL_RADIUS_M, 3);
+    const ballDiameter = 2 * BALL_RADIUS_M;
 
     if (this.valveOpen) {
       this.suctionTimer += dt;
@@ -202,371 +226,224 @@ export class LottoPhysicsEngine {
       this.suctionTimer = 0;
     }
 
-    for (let s = 0; s < subSteps; s++) {
-      this.time += subDt;
+    this.time += dt;
+    let maxAirSpeed = 0;
+    let ouEnergySum = 0;
+    let activeCount = 0;
 
-      // Update each ball
-      for (const b of this.balls) {
-        if (b.extracted) continue;
+    for (const b of this.balls) {
+      if (b.extracted) continue;
 
-        // Ball already captured in extraction tube -> pneumatic lift to top
-        if (b.inTube) {
-          b.vx = (DRUM_CENTER.x - b.x) * 14;
-          b.vy = -420; // Steady upward pneumatic speed
-          b.x += b.vx * subDt;
-          b.y += b.vy * subDt;
-          b.angle += b.omega * subDt;
+      // Captured in top extraction tube -> pneumatic lift (+y)
+      if (b.inTube) {
+        b.vx = -b.x * 14;
+        b.vz = -b.z * 14;
+        b.vy = 0.55; // steady 0.55 m/s upward lift
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        b.z += b.vz * dt;
 
-          if (b.y <= TUBE_TOP_Y) {
-            b.extracted = true;
-            b.inTube = false;
-            this.extractedBalls.push(b);
-            this.valveOpen = false;
-            this.suctionTimer = 0;
-            if (onBallExtracted) onBallExtracted(b);
+        if (b.y >= TUBE_TOP_Y) {
+          b.extracted = true;
+          b.inTube = false;
+          this.extractedBalls.push(b);
+          this.valveOpen = false;
+          this.suctionTimer = 0;
+          if (onBallExtracted) onBallExtracted(b);
+        }
+        continue;
+      }
+
+      // Pre-drop rack
+      if (!b.inDrum) {
+        if (!this.gateOpen) continue;
+        b.vy -= GRAVITY * dt;
+        b.x += b.vx * dt;
+        b.y += b.vy * dt;
+        b.z += b.vz * dt;
+
+        // Funnel guide into top opening
+        if (b.y > DRUM_RADIUS_M - 0.03) {
+          const rHoriz = Math.hypot(b.x, b.z);
+          const maxR = Math.max(0.055, 0.14 - (b.y - DRUM_RADIUS_M) * 0.45);
+          if (rHoriz > maxR && rHoriz > 1e-5) {
+            const nx = b.x / rHoriz;
+            const nz = b.z / rHoriz;
+            b.x = nx * maxR;
+            b.z = nz * maxR;
+            b.vx *= -0.4;
+            b.vz *= -0.4;
           }
+        }
+
+        const dist = Math.hypot(b.x, b.y, b.z);
+        if (dist < DRUM_RADIUS_M - BALL_RADIUS_M - 0.005 && b.y < DRUM_RADIUS_M - 0.025) {
+          b.inDrum = true;
+        }
+        continue;
+      }
+
+      // Inside 3D mixing drum
+      const air = this.getAirVelocityMs(b.x, b.y, b.z, this.time);
+
+      // Exact 3D Gaussian Ornstein-Uhlenbeck turbulence discretization
+      const tau = 0.14;
+      const sigmaTurb = 2.6 * this.blowerPower * this.params.turbulenceGain;
+      const decay = Math.exp(-dt / tau);
+      const ouStd = sigmaTurb * Math.sqrt(1 - Math.exp((-2 * dt) / tau));
+      b.ouVelX = decay * b.ouVelX + ouStd * gaussianRandom(this.rng);
+      b.ouVelY = decay * b.ouVelY + ouStd * gaussianRandom(this.rng);
+      b.ouVelZ = decay * b.ouVelZ + ouStd * gaussianRandom(this.rng);
+
+      const ux = air.vx + b.ouVelX;
+      const uy = air.vy + b.ouVelY;
+      const uz = air.vz + b.ouVelZ;
+      maxAirSpeed = Math.max(maxAirSpeed, Math.hypot(ux, uy, uz));
+      ouEnergySum += b.ouVelX * b.ouVelX + b.ouVelY * b.ouVelY + b.ouVelZ * b.ouVelZ;
+      activeCount++;
+
+      const wx = ux - b.vx;
+      const wy = uy - b.vy;
+      const wz = uz - b.vz;
+      const wMag = Math.hypot(wx, wy, wz);
+
+      // 1. Schiller-Naumann Sphere Drag
+      const reP = (rho * wMag * ballDiameter) / mu;
+      const cd = sphereDragCoeff(reP);
+      const dragFactor = wMag > 1e-6 ? 0.5 * rho * cd * ballArea * wMag : 0;
+      const fDragX = dragFactor * wx;
+      const fDragY = dragFactor * wy;
+      const fDragZ = dragFactor * wz;
+
+      // 2. 3D Magnus Lift ~ Cm * rho * r^3 * (omega x w)
+      const magnusFactor = MAGNUS_COEFF * rho * Math.pow(BALL_RADIUS_M, 3);
+      const fMagX = magnusFactor * (b.wy * wz - b.wz * wy);
+      const fMagY = magnusFactor * (b.wz * wx - b.wx * wz);
+      const fMagZ = magnusFactor * (b.wx * wy - b.wy * wx);
+
+      // 3. Buoyancy-corrected Gravity (-y)
+      const fGravY = -(BALL_MASS_KG - rho * ballVol) * GRAVITY;
+
+      b.vx += ((fDragX + fMagX) / BALL_MASS_KG) * dt;
+      b.vy += ((fDragY + fMagY + fGravY) / BALL_MASS_KG) * dt;
+      b.vz += ((fDragZ + fMagZ) / BALL_MASS_KG) * dt;
+
+      const spinDecay = Math.exp(-2.4 * dt);
+      b.wx *= spinDecay;
+      b.wy *= spinDecay;
+      b.wz *= spinDecay;
+
+      b.x += b.vx * dt;
+      b.y += b.vy * dt;
+      b.z += b.vz * dt;
+
+      // Capture into top extraction tube if valve is open
+      const rHoriz = Math.hypot(b.x, b.z);
+      if (
+        this.valveOpen &&
+        rHoriz < TUBE_RADIUS_M - BALL_RADIUS_M * 0.15 &&
+        b.y > TUBE_MOUTH_Y - 0.01 &&
+        b.vy > -0.08
+      ) {
+        const anyInTube = this.balls.some((other) => other.inTube);
+        if (!anyInTube) {
+          b.inTube = true;
           continue;
-        }
-
-        // Pre-drop rack state
-        if (!b.inDrum) {
-          if (!this.gateOpen) {
-            continue;
-          }
-          // Falling through funnel into drum
-          b.vy += (GRAVITY / PX_TO_M) * subDt;
-          b.x += b.vx * subDt;
-          b.y += b.vy * subDt;
-
-          // Funnel guide walls
-          if (b.y < DRUM_CENTER.y - DRUM_RADIUS_PX + 30) {
-            const funnelHalfW = 105 - Math.max(0, (b.y - 140) * 0.45);
-            const relX = b.x - DRUM_CENTER.x;
-            if (Math.abs(relX) > funnelHalfW) {
-              b.x = DRUM_CENTER.x + Math.sign(relX) * funnelHalfW;
-              b.vx *= -0.5;
-            }
-          }
-
-          const distFromCenter = Math.hypot(b.x - DRUM_CENTER.x, b.y - DRUM_CENTER.y);
-          if (distFromCenter < DRUM_RADIUS_PX - BALL_RADIUS_PX - 4 && b.y > DRUM_CENTER.y - DRUM_RADIUS_PX + 20) {
-            b.inDrum = true;
-          }
-          continue;
-        }
-
-        // Inside mixing drum: apply Aerodynamics + Thermodynamics + Turbulence
-        const air = this.getAirVelocityMs(b.x, b.y, this.time);
-
-        // Ornstein-Uhlenbeck stochastic turbulence fluctuation
-        const tau = 0.14; // integral timescale (s)
-        const sigmaTurb = 2.8 * this.blowerPower * this.params.turbulenceGain;
-        const randX = (Math.random() * 2 - 1) * 1.732;
-        const randY = (Math.random() * 2 - 1) * 1.732;
-        b.ouX += (-b.ouX / tau) * subDt + sigmaTurb * Math.sqrt(2 / tau) * Math.sqrt(subDt) * randX;
-        b.ouY += (-b.ouY / tau) * subDt + sigmaTurb * Math.sqrt(2 / tau) * Math.sqrt(subDt) * randY;
-
-        const vBallXM = b.vx * PX_TO_M;
-        const vBallYM = b.vy * PX_TO_M;
-
-        const vRelX = (air.vx + b.ouX) - vBallXM;
-        const vRelY = (air.vy + b.ouY) - vBallYM;
-        const vRelMag = Math.hypot(vRelX, vRelY);
-
-        // 1. Quadratic Drag Force: Fd = 0.5 * rho * Cd * A * |v_rel| * v_rel
-        const dragFactor = 0.5 * rho * DRAG_COEFF * ballAreaM2 * vRelMag;
-        const fDragX = dragFactor * vRelX;
-        const fDragY = dragFactor * vRelY;
-
-        // 2. Magnus Effect (Lift from spin): Fm = Cm * rho * r^3 * (omega x v_rel)
-        const magnusFactor = MAGNUS_COEFF * rho * Math.pow(ballRadiusM, 3);
-        const fMagnusX = magnusFactor * (-b.omega * vRelY);
-        const fMagnusY = magnusFactor * (b.omega * vRelX);
-
-        // 3. Gravity + Buoyancy: Fg = (m - rho * V) * g
-        const fGravY = (BALL_MASS_KG - rho * ballVolM3) * GRAVITY;
-
-        const axM = (fDragX + fMagnusX) / BALL_MASS_KG;
-        const ayM = (fDragY + fMagnusY + fGravY) / BALL_MASS_KG;
-
-        b.vx += (axM / PX_TO_M) * subDt;
-        b.vy += (ayM / PX_TO_M) * subDt;
-
-        // Angular damping
-        b.omega *= Math.pow(0.96, subDt * 60);
-
-        // Integrate position
-        b.x += b.vx * subDt;
-        b.y += b.vy * subDt;
-        b.angle += b.omega * subDt;
-
-        // Check capture into top extraction tube if valve is open
-        if (
-          this.valveOpen &&
-          Math.abs(b.x - DRUM_CENTER.x) < TUBE_HALF_WIDTH - 2 &&
-          b.y < TUBE_MOUTH_Y + 6 &&
-          b.vy < 40
-        ) {
-          // Ensure only 1 ball enters tube at a time
-          const anyInTube = this.balls.some((other) => other.inTube);
-          if (!anyInTube) {
-            b.inTube = true;
-            continue;
-          }
-        }
-
-        // Drum circular boundary collision
-        const dx = b.x - DRUM_CENTER.x;
-        const dy = b.y - DRUM_CENTER.y;
-        const dist = Math.hypot(dx, dy);
-        const maxDist = DRUM_RADIUS_PX - BALL_RADIUS_PX;
-
-        if (dist > maxDist && dist > 0.0001) {
-          const nx = dx / dist;
-          const ny = dy / dist;
-          b.x = DRUM_CENTER.x + nx * maxDist;
-          b.y = DRUM_CENTER.y + ny * maxDist;
-
-          const vn = b.vx * nx + b.vy * ny;
-          if (vn > 0) {
-            // Normal impulse
-            b.vx -= (1 + WALL_RESTITUTION) * vn * nx;
-            b.vy -= (1 + WALL_RESTITUTION) * vn * ny;
-
-            // Tangential friction -> spin coupling
-            const tx = -ny;
-            const ty = nx;
-            const vt = b.vx * tx + b.vy * ty;
-            b.omega += (vt * PX_TO_M) / ballRadiusM * 0.15;
-          }
         }
       }
 
-      // Ball-to-ball rigid body collisions
-      const minDist = BALL_RADIUS_PX * 2;
-      for (let i = 0; i < this.balls.length; i++) {
-        const a = this.balls[i];
-        if (a.extracted || a.inTube || (!a.inDrum && !this.gateOpen)) continue;
+      // 3D Spherical drum wall collision
+      const dist = Math.hypot(b.x, b.y, b.z);
+      const maxDist = DRUM_RADIUS_M - BALL_RADIUS_M;
+      if (dist > maxDist && dist > 1e-6) {
+        const nx = b.x / dist;
+        const ny = b.y / dist;
+        const nz = b.z / dist;
+        b.x = nx * maxDist;
+        b.y = ny * maxDist;
+        b.z = nz * maxDist;
 
-        for (let j = i + 1; j < this.balls.length; j++) {
-          const b = this.balls[j];
-          if (b.extracted || b.inTube || (!b.inDrum && !this.gateOpen)) continue;
+        const vn = b.vx * nx + b.vy * ny + b.vz * nz;
+        if (vn > 0) {
+          b.vx -= (1 + WALL_RESTITUTION) * vn * nx;
+          b.vy -= (1 + WALL_RESTITUTION) * vn * ny;
+          b.vz -= (1 + WALL_RESTITUTION) * vn * nz;
 
-          const dx = b.x - a.x;
-          const dy = b.y - a.y;
-          const distSq = dx * dx + dy * dy;
+          // Tangential velocity -> 3D spin coupling (n x v_t / r)
+          const vtx = b.vx - vn * nx;
+          const vty = b.vy - vn * ny;
+          const vtz = b.vz - vn * nz;
+          b.wx += ((ny * vtz - nz * vty) / BALL_RADIUS_M) * 0.1;
+          b.wy += ((nz * vtx - nx * vtz) / BALL_RADIUS_M) * 0.1;
+          b.wz += ((nx * vty - ny * vtx) / BALL_RADIUS_M) * 0.1;
+        }
+      }
+    }
 
-          if (distSq < minDist * minDist && distSq > 0.0001) {
-            const dist = Math.sqrt(distSq);
-            const nx = dx / dist;
-            const ny = dy / dist;
-            const overlap = (minDist - dist) * 0.5;
+    // 3D Sphere-to-sphere rigid body collisions
+    const minDist = BALL_RADIUS_M * 2;
+    const minDistSq = minDist * minDist;
+    for (let i = 0; i < this.balls.length; i++) {
+      const a = this.balls[i];
+      if (a.extracted || a.inTube || (!a.inDrum && !this.gateOpen)) continue;
 
-            a.x -= nx * overlap;
-            a.y -= ny * overlap;
-            b.x += nx * overlap;
-            b.y += ny * overlap;
+      for (let j = i + 1; j < this.balls.length; j++) {
+        const b = this.balls[j];
+        if (b.extracted || b.inTube || (!b.inDrum && !this.gateOpen)) continue;
 
-            const rvx = b.vx - a.vx;
-            const rvy = b.vy - a.vy;
-            const velAlongNormal = rvx * nx + rvy * ny;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dz = b.z - a.z;
+        const distSq = dx * dx + dy * dy + dz * dz;
 
-            if (velAlongNormal < 0) {
-              const jImpulse = (-(1 + RESTITUTION) * velAlongNormal) * 0.5;
-              a.vx -= jImpulse * nx;
-              a.vy -= jImpulse * ny;
-              b.vx += jImpulse * nx;
-              b.vy += jImpulse * ny;
+        if (distSq < minDistSq && distSq > 1e-10) {
+          const dist = Math.sqrt(distSq);
+          const nx = dx / dist;
+          const ny = dy / dist;
+          const nz = dz / dist;
+          const overlap = (minDist - dist) * 0.5;
 
-              // Tangential spin exchange
-              const tx = -ny;
-              const ty = nx;
-              const vt = rvx * tx + rvy * ty;
-              const spinTransfer = (vt * PX_TO_M) / ballRadiusM * 0.12;
-              a.omega += spinTransfer;
-              b.omega -= spinTransfer;
-            }
+          a.x -= nx * overlap;
+          a.y -= ny * overlap;
+          a.z -= nz * overlap;
+          b.x += nx * overlap;
+          b.y += ny * overlap;
+          b.z += nz * overlap;
+
+          const rvx = b.vx - a.vx;
+          const rvy = b.vy - a.vy;
+          const rvz = b.vz - a.vz;
+          const vn = rvx * nx + rvy * ny + rvz * nz;
+
+          if (vn < 0) {
+            const jImp = -0.5 * (1 + RESTITUTION) * vn;
+            a.vx -= jImp * nx;
+            a.vy -= jImp * ny;
+            a.vz -= jImp * nz;
+            b.vx += jImp * nx;
+            b.vy += jImp * ny;
+            b.vz += jImp * nz;
           }
         }
       }
     }
 
-    // Update live telemetry
+    // Update telemetry
     let speedSum = 0;
-    let activeCount = 0;
     for (const b of this.balls) {
       if (b.inDrum && !b.extracted) {
-        speedSum += Math.hypot(b.vx, b.vy) * PX_TO_M;
-        activeCount++;
+        speedSum += Math.hypot(b.vx, b.vy, b.vz);
       }
     }
     const avgBallSpeed = activeCount > 0 ? speedSum / activeCount : 0;
-    const charVel = Math.max(avgBallSpeed, this.params.blowerSpeedMs * this.blowerPower * 0.5);
-    const Re = (rho * charVel * ballDiameterM) / mu;
-    const turbI = Re > 100 ? 0.16 * Math.pow(Re, -0.125) * this.params.turbulenceGain : 0;
+    const uRef = Math.max(avgBallSpeed, this.params.blowerSpeedMs * this.blowerPower * 0.5);
+    const Re = (rho * uRef * ballDiameter) / mu;
+    const ouRms3D = activeCount > 0 ? Math.sqrt(ouEnergySum / (3 * activeCount)) : 0;
+    const turbI3D = uRef > 0.05 ? ouRms3D / uRef : 0;
 
     this.telemetry.avgBallSpeedMs = avgBallSpeed;
     this.telemetry.reynoldsNumber = Re;
-    this.telemetry.turbulenceIntensity = turbI;
-  }
-
-  render(ctx, width, height) {
-    ctx.clearRect(0, 0, width, height);
-
-    // Subtle background radial glow
-    const bgGrad = ctx.createRadialGradient(
-      DRUM_CENTER.x, DRUM_CENTER.y, 20,
-      DRUM_CENTER.x, DRUM_CENTER.y, 300
-    );
-    bgGrad.addColorStop(0, 'rgba(30, 58, 138, 0.22)');
-    bgGrad.addColorStop(1, 'rgba(15, 23, 42, 0)');
-    ctx.fillStyle = bgGrad;
-    ctx.fillRect(0, 0, width, height);
-
-    // 1. Pre-drop rack frame
-    ctx.save();
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-    ctx.lineWidth = 2;
-    for (let c = 0; c < 5; c++) {
-      const cx = DRUM_CENTER.x - 76 + c * 38;
-      ctx.beginPath();
-      ctx.moveTo(cx - 16, 16);
-      ctx.lineTo(cx - 16, 188);
-      ctx.moveTo(cx + 16, 16);
-      ctx.lineTo(cx + 16, 188);
-      ctx.stroke();
-    }
-    // Trapdoor bar
-    if (!this.gateOpen) {
-      ctx.strokeStyle = '#f59e0b';
-      ctx.lineWidth = 4;
-      ctx.beginPath();
-      ctx.moveTo(DRUM_CENTER.x - 98, 192);
-      ctx.lineTo(DRUM_CENTER.x + 98, 192);
-      ctx.stroke();
-    }
-    ctx.restore();
-
-    // 2. Top Extraction Tube
-    ctx.save();
-    ctx.fillStyle = 'rgba(148, 163, 184, 0.08)';
-    ctx.strokeStyle = 'rgba(148, 163, 184, 0.5)';
-    ctx.lineWidth = 2.5;
-    ctx.beginPath();
-    ctx.rect(DRUM_CENTER.x - TUBE_HALF_WIDTH, TUBE_TOP_Y - 18, TUBE_HALF_WIDTH * 2, TUBE_MOUTH_Y - TUBE_TOP_Y + 24);
-    ctx.fill();
-    ctx.stroke();
-    ctx.restore();
-
-    // 3. Air Streamlines visualization inside drum when blower is active
-    if (this.blowerPower > 0.05) {
-      ctx.save();
-      ctx.beginPath();
-      ctx.arc(DRUM_CENTER.x, DRUM_CENTER.y, DRUM_RADIUS_PX - 2, 0, Math.PI * 2);
-      ctx.clip();
-
-      const streamCount = 14;
-      ctx.lineWidth = 1.5;
-      for (let i = 0; i < streamCount; i++) {
-        const phase = (this.time * 2.2 + i * 0.45) % 1;
-        const xOffset = ((i - streamCount / 2) / (streamCount / 2)) * 90;
-        const startY = DRUM_CENTER.y + DRUM_RADIUS_PX - phase * DRUM_RADIUS_PX * 1.9;
-        const xPos = DRUM_CENTER.x + xOffset * (1 + (1 - phase) * 0.25) + Math.sin(this.time * 6 + i) * 14;
-        ctx.strokeStyle = `rgba(56, 189, 248, ${0.22 * this.blowerPower * (1 - Math.abs(phase - 0.5) * 1.6)})`;
-        ctx.beginPath();
-        ctx.moveTo(xPos, startY + 22);
-        ctx.lineTo(xPos, startY - 12);
-        ctx.stroke();
-      }
-      ctx.restore();
-    }
-
-    // 4. Mixing Drum Outer Glass & Rim
-    ctx.save();
-    ctx.beginPath();
-    ctx.arc(DRUM_CENTER.x, DRUM_CENTER.y, DRUM_RADIUS_PX, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.45)';
-    ctx.fill();
-    ctx.lineWidth = 5;
-    ctx.strokeStyle = '#64748b';
-    ctx.stroke();
-
-    // Inner specular highlight
-    ctx.beginPath();
-    ctx.arc(DRUM_CENTER.x, DRUM_CENTER.y, DRUM_RADIUS_PX - 6, Math.PI * 1.1, Math.PI * 1.45);
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.16)';
-    ctx.lineWidth = 4;
-    ctx.stroke();
-    ctx.restore();
-
-    // 5. Bottom Air Blower Nozzle
-    ctx.save();
-    ctx.fillStyle = this.blowerPower > 0.1 ? '#0ea5e9' : '#475569';
-    ctx.beginPath();
-    ctx.moveTo(DRUM_CENTER.x - 42, DRUM_CENTER.y + DRUM_RADIUS_PX + 24);
-    ctx.lineTo(DRUM_CENTER.x - 28, DRUM_CENTER.y + DRUM_RADIUS_PX - 4);
-    ctx.lineTo(DRUM_CENTER.x + 28, DRUM_CENTER.y + DRUM_RADIUS_PX - 4);
-    ctx.lineTo(DRUM_CENTER.x + 42, DRUM_CENTER.y + DRUM_RADIUS_PX + 24);
-    ctx.closePath();
-    ctx.fill();
-    ctx.restore();
-
-    // 6. Top Extraction Valve indicator
-    ctx.save();
-    ctx.strokeStyle = this.valveOpen ? '#22c55e' : '#ef4444';
-    ctx.lineWidth = 4;
-    if (!this.valveOpen) {
-      ctx.beginPath();
-      ctx.moveTo(DRUM_CENTER.x - TUBE_HALF_WIDTH, TUBE_MOUTH_Y);
-      ctx.lineTo(DRUM_CENTER.x + TUBE_HALF_WIDTH, TUBE_MOUTH_Y);
-      ctx.stroke();
-    } else {
-      // Open suction glow
-      ctx.fillStyle = 'rgba(34, 197, 94, 0.25)';
-      ctx.beginPath();
-      ctx.arc(DRUM_CENTER.x, TUBE_MOUTH_Y, 26, 0, Math.PI * 2);
-      ctx.fill();
-    }
-    ctx.restore();
-
-    // 7. Render all non-extracted balls
-    for (const b of this.balls) {
-      if (b.extracted) continue;
-      this.drawBall(ctx, b);
-    }
-  }
-
-  drawBall(ctx, b) {
-    ctx.save();
-    ctx.translate(b.x, b.y);
-
-    // Spherical shading
-    const grad = ctx.createRadialGradient(-4, -4, 2, 0, 0, BALL_RADIUS_PX);
-    grad.addColorStop(0, b.colors.highlight);
-    grad.addColorStop(0.55, b.colors.main);
-    grad.addColorStop(1, b.colors.shadow);
-
-    ctx.beginPath();
-    ctx.arc(0, 0, BALL_RADIUS_PX, 0, Math.PI * 2);
-    ctx.fillStyle = grad;
-    ctx.fill();
-    ctx.lineWidth = 1;
-    ctx.strokeStyle = 'rgba(0,0,0,0.28)';
-    ctx.stroke();
-
-    // White number circle rotating slightly with ball angle
-    ctx.rotate(b.angle);
-    ctx.beginPath();
-    ctx.arc(0, 0, BALL_RADIUS_PX * 0.56, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.92)';
-    ctx.fill();
-
-    ctx.fillStyle = '#0f172a';
-    ctx.font = 'bold 11px system-ui, -apple-system, sans-serif';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(String(b.num), 0, 0.5);
-
-    ctx.restore();
+    this.telemetry.machNumber = maxAirSpeed / speedOfSound;
+    this.telemetry.turbulenceIntensity3D = turbI3D;
   }
 }

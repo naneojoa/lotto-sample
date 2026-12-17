@@ -1,12 +1,11 @@
 /**
- * Broadcast-accurate Lotto 6/45 Draw State Machine
- * Phases:
- * - IDLE: Balls aligned in 5 pre-drop tubes
- * - DROPPING: Trapdoor opens, 45 balls drop into drum (~4s)
- * - MIXING: Air blower ramps up, turbulent mixing (~8s)
- * - DRAWING: Sequentially extracts 6 main numbers + 1 bonus number (~3.5s pause between draws)
- * - COMPLETED: Blower spins down, final sorted numbers presented
+ * Broadcast-paced Lotto 6/45 Draw State Machine
+ * Uses a fixed-timestep accumulator (FIXED_DT = 1/120 s) so state transitions and
+ * physics simulation advance in exact lockstep at 1x, 2x, and 5x speed multipliers.
  */
+
+export const FIXED_DT = 1 / 120;
+const MAX_STEPS_PER_FRAME = 24;
 
 export const DRAW_PHASES = {
   IDLE: 'IDLE',
@@ -32,7 +31,9 @@ export class DrawStateMachine {
 
     this.phase = DRAW_PHASES.IDLE;
     this.phaseTimer = 0;
-    this.speedMultiplier = 1; // 1x = real broadcast tempo
+    this.simElapsed = 0;
+    this.accumulator = 0;
+    this.speedMultiplier = 1;
 
     this.mainNumbers = [];
     this.bonusNumber = null;
@@ -43,12 +44,14 @@ export class DrawStateMachine {
   start() {
     if (this.phase !== DRAW_PHASES.IDLE && this.phase !== DRAW_PHASES.COMPLETED) return;
 
-    this.audio.init();
+    this.audio?.init();
     this.physics.resetBalls();
     this.mainNumbers = [];
     this.bonusNumber = null;
     this.waitingNextDraw = false;
     this.betweenDrawTimer = 0;
+    this.accumulator = 0;
+    this.simElapsed = 0;
 
     this.phase = DRAW_PHASES.DROPPING;
     this.phaseTimer = 0;
@@ -63,9 +66,11 @@ export class DrawStateMachine {
     this.bonusNumber = null;
     this.waitingNextDraw = false;
     this.betweenDrawTimer = 0;
+    this.accumulator = 0;
+    this.simElapsed = 0;
     this.phase = DRAW_PHASES.IDLE;
     this.phaseTimer = 0;
-    this.audio.setBlowerLevel(0);
+    this.audio?.setBlowerLevel(0);
     this.notifyState();
   }
 
@@ -74,11 +79,27 @@ export class DrawStateMachine {
   }
 
   update(dtRaw) {
-    const dt = dtRaw * this.speedMultiplier;
+    const clampedRealDt = Math.min(Math.max(dtRaw, 0), 0.05);
+    this.accumulator += clampedRealDt * this.speedMultiplier;
+
+    let steps = 0;
+    while (this.accumulator >= FIXED_DT && steps < MAX_STEPS_PER_FRAME) {
+      this.stepFixed(FIXED_DT);
+      this.accumulator -= FIXED_DT;
+      steps++;
+    }
+    if (steps >= MAX_STEPS_PER_FRAME) {
+      this.accumulator = 0;
+    }
+
+    this.audio?.setBlowerLevel(this.physics.blowerPower);
+  }
+
+  stepFixed(dt) {
+    this.simElapsed += dt;
     this.phaseTimer += dt;
 
     if (this.phase === DRAW_PHASES.DROPPING) {
-      // Gentle initial airflow as balls fall
       this.physics.blowerPower = Math.min(0.4, 0.15 + this.phaseTimer * 0.07);
       if (this.phaseTimer >= 4.0) {
         this.phase = DRAW_PHASES.MIXING;
@@ -86,7 +107,6 @@ export class DrawStateMachine {
         this.notifyState();
       }
     } else if (this.phase === DRAW_PHASES.MIXING) {
-      // Ramp blower to full power for turbulent mixing
       this.physics.blowerPower = Math.min(1.0, 0.4 + this.phaseTimer * 0.25);
       if (this.phaseTimer >= 8.0) {
         this.phase = DRAW_PHASES.DRAWING;
@@ -99,7 +119,6 @@ export class DrawStateMachine {
       this.physics.blowerPower = 1.0;
       if (this.waitingNextDraw) {
         this.betweenDrawTimer += dt;
-        // Slightly longer dramatic pause before bonus ball (7th ball)
         const waitDuration = this.mainNumbers.length === 6 ? 4.2 : 3.2;
         if (this.betweenDrawTimer >= waitDuration) {
           this.waitingNextDraw = false;
@@ -109,21 +128,16 @@ export class DrawStateMachine {
         }
       }
     } else if (this.phase === DRAW_PHASES.COMPLETED) {
-      // Spin down blower smoothly
       this.physics.blowerPower = Math.max(0, this.physics.blowerPower - dt * 0.5);
     }
 
-    this.audio.setBlowerLevel(this.physics.blowerPower);
-
-    // Step physics (sub-stepped at accelerated dt)
-    const physicsDt = Math.min(dt, 0.05);
-    this.physics.step(physicsDt, (ball) => this.handleBallExtracted(ball));
+    this.physics.stepFixed(dt, (ball) => this.handleBallExtracted(ball));
   }
 
   handleBallExtracted(ball) {
     if (this.mainNumbers.length < 6) {
       this.mainNumbers.push(ball.num);
-      this.audio.playBallDrawn(false);
+      this.audio?.playBallDrawn(false);
       this.waitingNextDraw = true;
       this.betweenDrawTimer = 0;
       if (this.callbacks.onBallDrawn) {
@@ -131,10 +145,10 @@ export class DrawStateMachine {
       }
     } else if (this.bonusNumber === null) {
       this.bonusNumber = ball.num;
-      this.audio.playBallDrawn(true);
+      this.audio?.playBallDrawn(true);
       this.phase = DRAW_PHASES.COMPLETED;
       this.phaseTimer = 0;
-      this.audio.playCompleteFanfare();
+      this.audio?.playCompleteFanfare();
       if (this.callbacks.onBallDrawn) {
         this.callbacks.onBallDrawn(ball.num, true, 7);
       }

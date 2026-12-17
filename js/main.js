@@ -1,20 +1,24 @@
 import { LottoPhysicsEngine, getBallColor } from './physics.js';
+import { Lotto3DRenderer } from './renderer3d.js';
 import { LottoAudio } from './audio.js';
 import { DrawStateMachine, DRAW_PHASES } from './drawMachine.js';
 import {
-  loadOfficialDataset,
-  saveOfficialDataset,
+  DEFAULT_START_ROUND,
+  DEFAULT_END_ROUND,
+  loadOfficialSnapshot,
+  saveOfficialSnapshot,
+  buildSnapshotMeta,
   loadSimHistory,
   addSimHistory,
   clearSimHistory,
   parseLottoCSV,
+  parseLottoJSON,
   fetchRoundFromApi,
 } from './historyData.js';
-import { analyzeDataset, generateOptimalCandidates } from './stats.js';
+import { analyzeDataset, generateCandidateSets, THEORETICAL } from './stats.js';
 
-// DOM Elements
-const canvas = document.getElementById('lotto-canvas');
-const ctx = canvas.getContext('2d');
+const container3D = document.getElementById('lotto-3d-container');
+const renderer3D = new Lotto3DRenderer(container3D);
 const btnStart = document.getElementById('btn-start');
 const btnReset = document.getElementById('btn-reset');
 const btnMute = document.getElementById('btn-mute');
@@ -24,14 +28,14 @@ const valveBadge = document.getElementById('valve-badge');
 const mainTray = document.getElementById('main-tray');
 const bonusTray = document.getElementById('bonus-tray');
 
-// HUD Elements
 const hudRho = document.getElementById('hud-rho');
 const hudMu = document.getElementById('hud-mu');
+const hudNu = document.getElementById('hud-nu');
 const hudRe = document.getElementById('hud-re');
+const hudMa = document.getElementById('hud-ma');
 const hudTurb = document.getElementById('hud-turb');
 const hudSpeed = document.getElementById('hud-speed');
 
-// Physics & State Machine
 const physics = new LottoPhysicsEngine();
 const audio = new LottoAudio();
 const machine = new DrawStateMachine(physics, audio, {
@@ -42,9 +46,9 @@ const machine = new DrawStateMachine(physics, audio, {
   },
 });
 
-let officialDataset = loadOfficialDataset();
+let officialSnapshot = null;
 let simHistory = loadSimHistory();
-let currentAnalysis = analyzeDataset(officialDataset, 500);
+let currentAnalysis = analyzeDataset([]);
 
 function createBallBadge(num, isBonus = false) {
   const colors = getBallColor(num);
@@ -73,7 +77,6 @@ function renderMachineState(state) {
   btnStart.disabled =
     state.phase !== DRAW_PHASES.IDLE && state.phase !== DRAW_PHASES.COMPLETED;
 
-  // Render Main 6 Slots
   const mainSlots = mainTray.querySelectorAll('.ball-slot');
   mainSlots.forEach((slot, idx) => {
     const num = state.mainNumbers[idx];
@@ -89,7 +92,6 @@ function renderMachineState(state) {
     }
   });
 
-  // Render Bonus Slot
   const bonusSlot = bonusTray.querySelector('.ball-slot');
   if (state.bonusNumber !== null) {
     const c = getBallColor(state.bonusNumber);
@@ -106,27 +108,27 @@ function renderMachineState(state) {
 function updateTelemetryHUD() {
   const t = physics.telemetry;
   hudRho.textContent = `${t.airDensity.toFixed(3)} kg/m³`;
-  hudMu.textContent = `${t.viscosity.toExponential(2)} Pa·s`;
+  hudMu.textContent = `${t.dynamicViscosity.toExponential(2)} Pa·s`;
+  hudNu.textContent = `${t.kinematicViscosity.toExponential(2)} m²/s`;
   hudRe.textContent = Math.round(t.reynoldsNumber).toLocaleString();
-  hudTurb.textContent = `${(t.turbulenceIntensity * 100).toFixed(1)}%`;
+  hudMa.textContent = `${t.machNumber.toFixed(3)} ${t.machNumber < 0.3 ? '(저마하)' : '(고마하)'}`;
+  hudTurb.textContent = `${(t.turbulenceIntensity3D * 100).toFixed(1)}%`;
   hudSpeed.textContent = `${t.avgBallSpeedMs.toFixed(2)} m/s`;
 }
 
-// Main 60fps Loop
 let lastTs = performance.now();
 function animate(now) {
   const dt = Math.min((now - lastTs) / 1000, 0.05);
   lastTs = now;
 
   machine.update(dt);
-  physics.render(ctx, canvas.width, canvas.height);
+  renderer3D.render(physics, dt);
   updateTelemetryHUD();
 
   requestAnimationFrame(animate);
 }
 requestAnimationFrame(animate);
 
-// Controls
 btnStart.addEventListener('click', () => machine.start());
 btnReset.addEventListener('click', () => machine.reset());
 
@@ -145,7 +147,6 @@ document.querySelectorAll('.speed-group .btn-chip').forEach((btn) => {
   });
 });
 
-// Physics Tuners
 function bindTuner(id, valId, paramKey) {
   const input = document.getElementById(id);
   const valEl = document.getElementById(valId);
@@ -160,7 +161,6 @@ bindTuner('param-turb', 'val-turb', 'turbulenceGain');
 bindTuner('param-temp', 'val-temp', 'temperatureC');
 bindTuner('param-press', 'val-press', 'pressureHpa');
 
-// Tabs
 document.querySelectorAll('.tab-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     document.querySelectorAll('.tab-btn').forEach((b) => b.classList.remove('active'));
@@ -170,33 +170,79 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
   });
 });
 
-// Analytics & Optimal Numbers UI
+function getSelectedRange() {
+  const val = document.getElementById('range-preset')?.value || '500-1254';
+  const [s, e] = val.split('-').map(Number);
+  return { startRound: s || DEFAULT_START_ROUND, endRound: e || DEFAULT_END_ROUND };
+}
+
 function renderAnalytics() {
-  currentAnalysis = analyzeDataset(officialDataset, 500);
+  const records = officialSnapshot?.records || [];
+  const { startRound, endRound } = getSelectedRange();
+  currentAnalysis = analyzeDataset(records, startRound, endRound);
+
   const summaryEl = document.getElementById('dataset-summary');
   const badgeEl = document.getElementById('dataset-source-badge');
+  const metaEl = document.getElementById('dataset-meta');
 
-  summaryEl.textContent = `${currentAnalysis.minRound}회 ~ ${currentAnalysis.maxRound}회 (${currentAnalysis.totalRounds}회분)`;
-  const hasReal = officialDataset.some((d) => d.source !== 'sample');
-  badgeEl.textContent = hasReal ? '실제/업로드 데이터' : '샘플 데이터';
-  badgeEl.className = hasReal ? 'badge-real' : 'badge-sample';
+  if (currentAnalysis.totalRounds === 0) {
+    summaryEl.textContent = `공식 데이터 미수집 (0 / ${currentAnalysis.expectedCount}회)`;
+    badgeEl.textContent = officialSnapshot?.status === 'failed' ? '수집 실패' : '미수집';
+    badgeEl.className = 'badge-sample';
+    metaEl.textContent = officialSnapshot?.error || 'CSV/JSON 파일을 업로드하거나 API 동기화를 실행하세요.';
+  } else {
+    const missingCount = currentAnalysis.missingRounds.length;
+    summaryEl.textContent = `${currentAnalysis.minRound}회 ~ ${currentAnalysis.maxRound}회 (${currentAnalysis.totalRounds} / ${currentAnalysis.expectedCount}회)`;
+    if (currentAnalysis.isComplete) {
+      badgeEl.textContent = `${currentAnalysis.expectedCount}회 완전`;
+      badgeEl.className = 'badge-real';
+    } else {
+      badgeEl.textContent = `부분/누락 (${missingCount}회 누락)`;
+      badgeEl.className = 'badge-sample';
+    }
+    const ts = officialSnapshot?.collectedAt ? new Date(officialSnapshot.collectedAt).toLocaleString('ko-KR') : '-';
+    const src = officialSnapshot?.officialPageUrl || officialSnapshot?.endpointId || '-';
+    metaEl.textContent = `출처: ${src} · 기준시각: ${ts}`;
+  }
 
-  document.getElementById('stat-avg-sum').textContent = currentAnalysis.avgSum;
-  document.getElementById('stat-avg-odd').textContent = `${currentAnalysis.avgOddRatio}%`;
-  document.getElementById('stat-avg-consec').textContent = `${currentAnalysis.avgConsecutive}쌍`;
+  document.getElementById('stat-avg-sum').textContent =
+    currentAnalysis.totalRounds > 0 ? currentAnalysis.avgSum.toFixed(1) : '-';
+  document.getElementById('stat-avg-odd').textContent =
+    currentAnalysis.totalRounds > 0 ? `${(currentAnalysis.avgOddRatio * 100).toFixed(2)}%` : '-';
+  document.getElementById('stat-avg-high').textContent =
+    currentAnalysis.totalRounds > 0 ? `${(currentAnalysis.avgHighRatio * 100).toFixed(2)}%` : '-';
+  document.getElementById('stat-avg-consec').textContent =
+    currentAnalysis.totalRounds > 0 ? `${currentAnalysis.avgConsecutive.toFixed(2)}쌍` : '-';
 
-  renderOptimalCandidates();
+  renderCandidateSets();
   renderHotCold();
   renderFreqChart();
+  renderStatsTable();
   renderOfficialHistory();
 }
 
-function renderOptimalCandidates() {
+function renderCandidateSets() {
   const container = document.getElementById('optimal-list');
-  container.innerHTML = '';
-  const candidates = generateOptimalCandidates(currentAnalysis, 5);
+  const failBox = document.getElementById('optimal-failures');
+  const mode = document.getElementById('gen-mode').value;
+  const useBalanceFilter = document.getElementById('gen-filter').checked;
 
-  candidates.forEach((cand, idx) => {
+  container.innerHTML = '';
+  failBox.hidden = true;
+  failBox.textContent = '';
+
+  if (mode === 'empirical' && currentAnalysis.totalRounds === 0) {
+    container.innerHTML = '<p class="empty-msg">경험 비중 추출을 위해서는 먼저 선택한 범위의 공식 데이터를 로드하거나 업로드해야 합니다. (균등 무작위 모드는 데이터 없이도 동작합니다.)</p>';
+    return;
+  }
+
+  const { sets, failures } = generateCandidateSets(currentAnalysis, {
+    mode,
+    count: 5,
+    useBalanceFilter,
+  });
+
+  sets.forEach((cand, idx) => {
     const row = document.createElement('div');
     row.className = 'optimal-row';
 
@@ -204,25 +250,25 @@ function renderOptimalCandidates() {
     ballsDiv.className = 'mini-balls';
     const label = document.createElement('span');
     label.className = 'meta-tag';
-    label.textContent = `안${idx + 1}`;
+    label.textContent = `조합${idx + 1}`;
     label.style.marginRight = '4px';
     ballsDiv.appendChild(label);
 
     cand.numbers.forEach((n) => ballsDiv.appendChild(createBallBadge(n)));
-    const plus = document.createElement('span');
-    plus.textContent = '+';
-    plus.className = 'meta-tag';
-    ballsDiv.appendChild(plus);
-    ballsDiv.appendChild(createBallBadge(cand.bonus, true));
 
     const meta = document.createElement('span');
     meta.className = 'meta-tag';
-    meta.textContent = `합 ${cand.sum} · 홀${cand.oddCount}:짝${6 - cand.oddCount}`;
+    meta.textContent = `합 ${cand.sum} · 홀${cand.oddCount}:짝${6 - cand.oddCount} · 고${cand.highCount}:저${6 - cand.highCount}`;
 
     row.appendChild(ballsDiv);
     row.appendChild(meta);
     container.appendChild(row);
   });
+
+  if (failures.length > 0) {
+    failBox.hidden = false;
+    failBox.textContent = `주의: 요청한 5개 중 ${failures.length}개 조합이 제약 조건 내 생성에 실패했습니다 (${failures[0].reason}).`;
+  }
 }
 
 function renderHotCold() {
@@ -231,15 +277,17 @@ function renderHotCold() {
   hotEl.innerHTML = '';
   coldEl.innerHTML = '';
 
-  currentAnalysis.hotNumbers.forEach((item) => {
+  if (currentAnalysis.totalRounds === 0) return;
+
+  currentAnalysis.hotMain.forEach((item) => {
     const b = createBallBadge(item.num);
-    b.title = `${item.num}번: 1~2등 총 ${item.total12Count}회 출현`;
+    b.title = `${item.num}번: 본번호 ${item.mainCount}회 (${(item.mainPerDrawRatio * 100).toFixed(1)}%)`;
     hotEl.appendChild(b);
   });
 
-  currentAnalysis.coldNumbers.forEach((item) => {
+  currentAnalysis.coldMain.forEach((item) => {
     const b = createBallBadge(item.num);
-    b.title = `${item.num}번: 최근 ${item.gap}회 미출현`;
+    b.title = `${item.num}번: 본번호 ${item.mainCount}회 (${(item.mainPerDrawRatio * 100).toFixed(1)}%)`;
     coldEl.appendChild(b);
   });
 }
@@ -251,12 +299,34 @@ function renderFreqChart() {
   const h = chart.height;
   cCtx.clearRect(0, 0, w, h);
 
+  const sumCheckEl = document.getElementById('ratio-sums-check');
+  if (currentAnalysis.totalRounds === 0) {
+    sumCheckEl.textContent = '데이터가 로드되면 1~45 경험 비율 합계 검증(회당포함합=6.000, 슬롯비중합=1.000, 보너스합=1.000)이 표시됩니다.';
+    return;
+  }
+
+  const sc = currentAnalysis.sumsCheck;
+  sumCheckEl.textContent =
+    `합계 검증: Σ(cₙ/N)=${sc.mainPerDrawRatioSum.toFixed(4)} (이론 6.0) · ` +
+    `Σ(cₙ/6N)=${sc.mainSlotShareSum.toFixed(4)} (이론 1.0) · ` +
+    `Σ(bₙ/N)=${sc.bonusPerDrawRatioSum.toFixed(4)} (이론 1.0)`;
+
   const stats = currentAnalysis.numberStats;
-  const maxVal = Math.max(1, ...stats.map((s) => s.total12Count));
+  const maxVal = Math.max(THEORETICAL.mainInclusionProb * 1.4, ...stats.map((s) => s.mainPerDrawRatio));
   const barW = (w - 24) / 45;
 
+  // Theoretical 6/45 baseline
+  const baseY = h - 20 - (THEORETICAL.mainInclusionProb / maxVal) * (h - 32);
+  cCtx.strokeStyle = 'rgba(248, 250, 252, 0.45)';
+  cCtx.setLineDash([4, 4]);
+  cCtx.beginPath();
+  cCtx.moveTo(12, baseY);
+  cCtx.lineTo(w - 12, baseY);
+  cCtx.stroke();
+  cCtx.setLineDash([]);
+
   stats.forEach((s, i) => {
-    const barH = (s.total12Count / maxVal) * (h - 32);
+    const barH = (s.mainPerDrawRatio / maxVal) * (h - 32);
     const x = 12 + i * barW;
     const y = h - 20 - barH;
     const colors = getBallColor(s.num);
@@ -271,6 +341,24 @@ function renderFreqChart() {
       cCtx.fillText(String(s.num), x + barW / 2, h - 6);
     }
   });
+}
+
+function renderStatsTable() {
+  const tbody = document.getElementById('stats-table-body');
+  tbody.innerHTML = '';
+  if (currentAnalysis.totalRounds === 0) return;
+
+  for (const s of currentAnalysis.numberStats) {
+    const tr = document.createElement('tr');
+    tr.innerHTML = `
+      <td><strong>${s.num}</strong></td>
+      <td>${s.mainCount}</td>
+      <td>${(s.mainPerDrawRatio * 100).toFixed(2)}% [${(s.mainLower95 * 100).toFixed(1)}~${(s.mainUpper95 * 100).toFixed(1)}%]</td>
+      <td>${(s.mainSlotShare * 100).toFixed(2)}%</td>
+      <td>${(s.bonusPerDrawRatio * 100).toFixed(2)}%</td>
+    `;
+    tbody.appendChild(tr);
+  }
 }
 
 function renderSimHistory(list) {
@@ -311,15 +399,20 @@ function renderSimHistory(list) {
 function renderOfficialHistory() {
   const el = document.getElementById('official-history-list');
   el.innerHTML = '';
-  const recent = [...officialDataset].slice(-30).reverse();
+  const records = officialSnapshot?.records || [];
+  if (!records.length) {
+    el.innerHTML = '<p class="empty-msg">수집/업로드된 공식 회차 데이터가 없습니다.</p>';
+    return;
+  }
 
+  const recent = [...records].slice(-30).reverse();
   recent.forEach((item) => {
     const row = document.createElement('div');
     row.className = 'history-item';
 
     const roundLabel = document.createElement('span');
     roundLabel.className = 'meta-tag';
-    roundLabel.textContent = `${item.round}회`;
+    roundLabel.textContent = `${item.round}회${item.drawDate ? ` (${item.drawDate})` : ''}`;
 
     const balls = document.createElement('div');
     balls.className = 'mini-balls';
@@ -336,24 +429,45 @@ function renderOfficialHistory() {
   });
 }
 
-// Event bindings for History & Dataset
-document.getElementById('btn-regen-optimal').addEventListener('click', renderOptimalCandidates);
+document.getElementById('btn-regen-optimal').addEventListener('click', renderCandidateSets);
+document.getElementById('gen-mode').addEventListener('change', renderCandidateSets);
+document.getElementById('gen-filter').addEventListener('change', renderCandidateSets);
+document.getElementById('range-preset').addEventListener('change', renderAnalytics);
+
 document.getElementById('btn-clear-sim').addEventListener('click', () => {
   simHistory = clearSimHistory();
   renderSimHistory(simHistory);
 });
 
-document.getElementById('csv-upload').addEventListener('change', async (e) => {
+document.getElementById('data-upload').addEventListener('change', async (e) => {
   const file = e.target.files[0];
   if (!file) return;
-  const text = await file.text();
-  const parsed = parseLottoCSV(text);
-  if (parsed.length > 0) {
-    officialDataset = saveOfficialDataset(parsed);
+  try {
+    const text = await file.text();
+    let parsed;
+    if (file.name.toLowerCase().endsWith('.json')) {
+      parsed = parseLottoJSON(text);
+    } else {
+      parsed = parseLottoCSV(text);
+    }
+
+    if (parsed.records.length === 0) {
+      alert(`유효한 회차 레코드가 없습니다. (거부된 행: ${parsed.rejectedCount}건)`);
+      return;
+    }
+
+    officialSnapshot = saveOfficialSnapshot(
+      buildSnapshotMeta(parsed.records, {
+        endpointId: `upload:${file.name}`,
+        collectedAt: parsed.meta?.collectedAt || new Date().toISOString(),
+      })
+    );
     renderAnalytics();
-    alert(`${parsed.length}개 회차 데이터를 성공적으로 불러왔습니다.`);
-  } else {
-    alert('유효한 로또 CSV 형식이 아닙니다. (형식: 회차,1,2,3,4,5,6,보너스)');
+    alert(
+      `${parsed.records.length}개 회차를 로드했습니다. (유효 범위: ${officialSnapshot.actualCount}/${officialSnapshot.expectedCount}회, 거부: ${parsed.rejectedCount}건, 중복 정리: ${parsed.duplicateRounds}건)`
+    );
+  } catch (err) {
+    alert(`파일 파싱 오류: ${err.message}`);
   }
 });
 
@@ -362,22 +476,34 @@ document.getElementById('btn-api-sync').addEventListener('click', async () => {
   btn.disabled = true;
   btn.textContent = '동기화 중...';
   try {
-    const latestKnown = officialDataset[officialDataset.length - 1]?.round || 1150;
-    const fetched = [];
-    for (let r = latestKnown + 1; r <= latestKnown + 5; r++) {
-      try {
-        const rec = await fetchRoundFromApi(r);
-        fetched.push(rec);
-      } catch {
-        break;
+    const { startRound, endRound } = getSelectedRange();
+    const newRecords = [...(officialSnapshot?.records || [])];
+    const existingSet = new Set(newRecords.map((x) => x.round));
+    for (let r = startRound; r <= endRound; r++) {
+      if (!existingSet.has(r)) {
+        try {
+          const { record } = await fetchRoundFromApi(r);
+          newRecords.push(record);
+          existingSet.add(r);
+        } catch {
+          // Record remains missing and will be surfaced in missingRounds
+        }
       }
     }
-    if (fetched.length > 0) {
-      officialDataset = saveOfficialDataset([...officialDataset, ...fetched]);
+
+    if (newRecords.length > 0) {
+      officialSnapshot = saveOfficialSnapshot(
+        buildSnapshotMeta(newRecords, {
+          startRound,
+          endRound,
+          endpointId: '/api/lotto',
+          collectedAt: new Date().toISOString(),
+        })
+      );
       renderAnalytics();
-      alert(`${fetched.length}개 최신 회차를 동기화했습니다.`);
+      alert(`동기화 완료: ${officialSnapshot.actualCount}/${officialSnapshot.expectedCount}회 (누락 ${officialSnapshot.missingRounds.length}회)`);
     } else {
-      alert('로컬 정적 서버에서는 /api/lotto가 비활성화되어 있거나 최신 회차가 없습니다. Vercel 배포 후 사용하거나 CSV 업로드를 이용해 주세요.');
+      alert('로컬 정적 서버에서는 /api/lotto가 비활성화되어 있습니다. python3 scripts/fetch_lotto.py 또는 CSV/JSON 업로드를 이용해 주세요.');
     }
   } finally {
     btn.disabled = false;
@@ -385,7 +511,7 @@ document.getElementById('btn-api-sync').addEventListener('click', async () => {
   }
 });
 
-// Initial render
+// Initialize
 renderMachineState({
   phase: DRAW_PHASES.IDLE,
   label: '추첨 대기 (공 정렬 완료)',
@@ -393,5 +519,9 @@ renderMachineState({
   bonusNumber: null,
   valveOpen: false,
 });
-renderAnalytics();
 renderSimHistory(simHistory);
+
+loadOfficialSnapshot().then((snap) => {
+  officialSnapshot = snap;
+  renderAnalytics();
+});
