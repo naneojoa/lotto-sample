@@ -1,0 +1,198 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>한국 로또 6/45 물리 추첨 시뮬레이터 &amp; 통계 분석</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <header class="app-header">
+    <div class="brand">
+      <span class="badge-live">2D PHYSICS SIM</span>
+      <h1>한국식 로또 6/45 추첨기</h1>
+      <p class="subtitle">공기역학 · 열역학 · 터뷸런스(난류) 기반 순수 물리 추첨 &amp; 500회~최신 이력 분석</p>
+    </div>
+    <div class="header-actions">
+      <div class="speed-group" title="방송 템포 배속">
+        <span>템포:</span>
+        <button class="btn-chip active" data-speed="1">1x (실제 방송)</button>
+        <button class="btn-chip" data-speed="2">2x</button>
+        <button class="btn-chip" data-speed="5">5x</button>
+      </div>
+      <button id="btn-mute" class="btn-secondary">🔊 소리 켜짐</button>
+    </div>
+  </header>
+
+  <main class="main-layout">
+    <!-- Left Column: 2D Physics Draw Machine + Telemetry + Controls -->
+    <section class="machine-panel card">
+      <div class="phase-banner">
+        <span id="phase-dot" class="phase-dot idle"></span>
+        <span id="phase-label">추첨 대기 (공 정렬 완료)</span>
+        <span id="valve-badge" class="valve-badge closed">추첨 밸브: 닫힘</span>
+      </div>
+
+      <div class="canvas-wrapper">
+        <canvas id="lotto-canvas" width="640" height="630"></canvas>
+
+        <!-- Real-time Physics Telemetry HUD -->
+        <div class="telemetry-hud">
+          <div class="hud-title">실시간 유체/열역학 HUD</div>
+          <div class="hud-row"><span>공기 밀도 (ρ)</span><strong id="hud-rho">1.196 kg/m³</strong></div>
+          <div class="hud-row"><span>동점성계수 (μ)</span><strong id="hud-mu">1.82e-5 Pa·s</strong></div>
+          <div class="hud-row"><span>레이놀즈 수 (Re)</span><strong id="hud-re">0</strong></div>
+          <div class="hud-row"><span>난류 강도 (I)</span><strong id="hud-turb">0.0%</strong></div>
+          <div class="hud-row"><span>평균 공 속도</span><strong id="hud-speed">0.00 m/s</strong></div>
+        </div>
+      </div>
+
+      <!-- Drawn Balls Tray -->
+      <div class="tray-section">
+        <div class="tray-group">
+          <span class="tray-label">당첨 번호 (추첨 순)</span>
+          <div id="main-tray" class="ball-slots">
+            <div class="ball-slot empty">1</div>
+            <div class="ball-slot empty">2</div>
+            <div class="ball-slot empty">3</div>
+            <div class="ball-slot empty">4</div>
+            <div class="ball-slot empty">5</div>
+            <div class="ball-slot empty">6</div>
+          </div>
+        </div>
+        <div class="tray-plus">+</div>
+        <div class="tray-group">
+          <span class="tray-label">보너스</span>
+          <div id="bonus-tray" class="ball-slots">
+            <div class="ball-slot empty bonus">B</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Machine Controls -->
+      <div class="controls-bar">
+        <button id="btn-start" class="btn-primary">▶ 추첨 시작</button>
+        <button id="btn-reset" class="btn-secondary">↺ 초기화</button>
+      </div>
+
+      <!-- Physics Parameter Tuners -->
+      <details class="physics-tuners">
+        <summary>공기역학 · 열역학 · 터뷸런스 파라미터 조절</summary>
+        <div class="tuner-grid">
+          <label>
+            <span>송풍기 풍속 (<strong id="val-blower">18.5</strong> m/s)</span>
+            <input type="range" id="param-blower" min="10" max="28" step="0.5" value="18.5" />
+          </label>
+          <label>
+            <span>난류(터뷸런스) 강도 계수 (<strong id="val-turb">1.0</strong>x)</span>
+            <input type="range" id="param-turb" min="0.2" max="2.5" step="0.1" value="1.0" />
+          </label>
+          <label>
+            <span>실내 온도 T (<strong id="val-temp">22.0</strong> °C)</span>
+            <input type="range" id="param-temp" min="5" max="40" step="0.5" value="22.0" />
+          </label>
+          <label>
+            <span>대기압 P (<strong id="val-press">1013.25</strong> hPa)</span>
+            <input type="range" id="param-press" min="960" max="1050" step="0.5" value="1013.25" />
+          </label>
+        </div>
+      </details>
+    </section>
+
+    <!-- Right Column: Analytics, Optimal Numbers, History, Physics Specs -->
+    <section class="side-panel card">
+      <nav class="tabs">
+        <button class="tab-btn active" data-tab="tab-optimal">최적안 &amp; 통계</button>
+        <button class="tab-btn" data-tab="tab-history">추첨 이력</button>
+        <button class="tab-btn" data-tab="tab-physics">물리 모델</button>
+      </nav>
+
+      <!-- Tab 1: Optimal Candidates & Historical Stats -->
+      <div id="tab-optimal" class="tab-content active">
+        <div class="dataset-bar">
+          <div>
+            <strong id="dataset-summary">500회 ~ 1150회 (651회분)</strong>
+            <span id="dataset-source-badge" class="badge-sample">샘플 데이터</span>
+          </div>
+          <div class="dataset-actions">
+            <label class="btn-small file-btn">
+              CSV 업로드
+              <input type="file" id="csv-upload" accept=".csv,.txt" hidden />
+            </label>
+            <button id="btn-api-sync" class="btn-small" title="Vercel 배포 환경에서 최신 회차 동기화">API 동기화</button>
+          </div>
+        </div>
+
+        <div class="notice-box">
+          <strong>통계적 안내:</strong> 실제 로또는 독립 시행이므로 과거 이력이 물리적 당첨 확률을 직접 높이지는 않습니다. 본 분석은 500회~최신 1·2등(보너스) 출현 빈도와 균형 지표를 바탕으로 참고용 <strong>최적 후보 조합</strong>을 도출합니다.
+        </div>
+
+        <div class="sub-header">
+          <h3>이력 기반 최적안 추천 조합 (Top 5)</h3>
+          <button id="btn-regen-optimal" class="btn-small">↻ 조합 다시 도출</button>
+        </div>
+        <div id="optimal-list" class="optimal-list"></div>
+
+        <div class="stats-summary-grid">
+          <div class="stat-box"><span>평균 번호 합계</span><strong id="stat-avg-sum">-</strong></div>
+          <div class="stat-box"><span>평균 홀수 비율</span><strong id="stat-avg-odd">-</strong></div>
+          <div class="stat-box"><span>회당 연속번호</span><strong id="stat-avg-consec">-</strong></div>
+        </div>
+
+        <h3 class="mt-12">1~45번 출현 빈도 분포 (1등 + 보너스)</h3>
+        <canvas id="freq-chart" width="520" height="170"></canvas>
+
+        <div class="hot-cold-grid">
+          <div>
+            <h4>최다 출현 (Hot 10)</h4>
+            <div id="hot-list" class="mini-balls"></div>
+          </div>
+          <div>
+            <h4>장기 미출현 (Cold 10)</h4>
+            <div id="cold-list" class="mini-balls"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Tab 2: History (Simulated + Official Dataset) -->
+      <div id="tab-history" class="tab-content">
+        <div class="sub-header">
+          <h3>내 물리 시뮬레이터 추첨 이력</h3>
+          <button id="btn-clear-sim" class="btn-small danger">이력 비우기</button>
+        </div>
+        <div id="sim-history-list" class="history-list">
+          <p class="empty-msg">아직 시뮬레이터로 추첨한 이력이 없습니다.</p>
+        </div>
+
+        <div class="sub-header mt-16">
+          <h3>과거 회차 데이터셋 (최근 30회 미리보기)</h3>
+        </div>
+        <div id="official-history-list" class="history-list compact"></div>
+      </div>
+
+      <!-- Tab 3: Physics Equations Reference -->
+      <div id="tab-physics" class="tab-content">
+        <h3>적용된 물리 엔진 공식</h3>
+        <div class="formula-card">
+          <h4>1. 열역학 (Thermodynamics)</h4>
+          <p><strong>이상기체 상태방정식:</strong> <code>ρ = P / (R_specific · T)</code><br />온도(T)와 기압(P)에 따라 공기 밀도(ρ)를 실시간 산출합니다.</p>
+          <p><strong>서덜랜드(Sutherland) 점성 공식:</strong> <code>μ(T) = μ₀ · (T/T₀)^(3/2) · (T₀+S)/(T+S)</code><br />온도에 따른 공기 동점성계수(μ) 변화를 반영합니다.</p>
+        </div>
+        <div class="formula-card">
+          <h4>2. 공기역학 (Aerodynamics)</h4>
+          <p><strong>항력 (Drag Force):</strong> <code>F_d = ½ · ρ · |v_rel| · C_d · A · v_rel</code><br />구형 공(C_d = 0.47, 직경 ~38.75mm)이 송풍 기류로부터 받는 추진력/저항력을 계산합니다.</p>
+          <p><strong>마그누스 양력 (Magnus Effect):</strong> <code>F_m = C_m · ρ · r³ · (ω × v_rel)</code><br />충돌로 발생한 공의 자전(ω)이 기류를 만나 횡방향 곡선 힘을 생성합니다.</p>
+          <p><strong>부력 보정 중력:</strong> <code>F_g = (m - ρ · V_ball) · g</code></p>
+        </div>
+        <div class="formula-card">
+          <h4>3. 터뷸런스 / 난류 (Turbulence)</h4>
+          <p><strong>레이놀즈 수:</strong> <code>Re = (ρ · v · D) / μ</code><br />추첨기 내부는 Re ≈ 10⁴ 이상의 난류 영역입니다.</p>
+          <p><strong>와류(Eddy) + Ornstein-Uhlenbeck 난류:</strong> 다중 스케일 회전 와류 유동장과 시간 상관 확률적 난류 속도 변동(u')을 결합해 데드존 없는 불규칙 교반을 구현합니다.</p>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <script type="module" src="./js/main.js"></script>
+</body>
+</html>
