@@ -143,6 +143,7 @@
           <strong>통계적 유의사항:</strong>
           매 회차는 독립 시행입니다. 500~1254회(755회) 표본은 과거 경험 비율의 <strong>표본오차를 줄여줄 뿐</strong> 다음 회차 예측 우위를 제공하지 않습니다.
           이론 확률: 본번호 포함 <code>6/45 (13.33%)</code> · 보너스 <code>1/45 (2.22%)</code> · 특정 6개 조합 <code>1/8,145,060</code>.
+          서로 다른 5게임의 1등 당첨 확률은 <code>5/8,145,060</code>이며, 5게임은 물리 예측 결과가 아닙니다.
           Wilson 95% 신뢰구간은 다음 회차 예측구간이 아닙니다.
         </div>
 
@@ -150,14 +151,15 @@
           <h3>6개 번호 조합 탐색기 (보너스 제외)</h3>
           <div class="explorer-controls">
             <select id="gen-mode" class="select-small">
-              <option value="uniform">균등 무작위 (1/45 동일)</option>
-              <option value="empirical">경험 슬롯 비중 비복원 가중</option>
+              <option value="uniform_baseline" selected>균등 기준 5게임 (무필터·무가중치)</option>
+              <option value="uniform">균등 무작위 (취향 필터 선택)</option>
+              <option value="empirical">경험 슬롯 비중 (취향용·예측 아님)</option>
             </select>
             <label class="chk-inline">
-              <input type="checkbox" id="gen-filter" checked />
+              <input type="checkbox" id="gen-filter" disabled />
               균형 필터
             </label>
-            <button id="btn-regen-optimal" class="btn-small">↻ 조합 생성</button>
+            <button id="btn-regen-optimal" class="btn-small">↻ 5게임 생성</button>
           </div>
         </div>
         <div id="optimal-list" class="optimal-list"></div>
@@ -169,6 +171,8 @@
           <div class="stat-box"><span>평균 고번호율 23~45 (51.11%)</span><strong id="stat-avg-high">-</strong></div>
           <div class="stat-box"><span>연속수 쌍/회 (이론 0.67)</span><strong id="stat-avg-consec">-</strong></div>
         </div>
+
+        <div id="bias-audit-box" class="notice-box mt-12">사전 편향 감사 결과 확인 중...</div>
 
         <h3 class="mt-12">1~45번 경험 비율 분포 (본번호 cₙ/N vs 슬롯비중 cₙ/6N vs 보너스 bₙ/N)</h3>
         <canvas id="freq-chart" width="520" height="170"></canvas>

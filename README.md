@@ -22,10 +22,21 @@ python3 scripts/fetch_lotto.py --start 500 --end 1254
 # 2. 데이터 무결성 및 코드/수치 검증
 python3 scripts/verify_lotto.py
 
-# 3. 로컬 웹 서버 실행
+# 3. 500~1254회(755회) 균등 추첨 대비 편향 감사 (Monte Carlo 2000회)
+python3 scripts/audit_draw_bias.py --trials 2000 --seed 1254
+
+# 4. 로컬 웹 서버 실행
 python3 -m http.server 8000
 ```
 브라우저에서 `http://localhost:8000` 접속
+
+### 편향 감사(`audit_draw_bias.py`) 결과 해석
+- 500~1254회(755건, 본번호 총 4,530 슬롯) 기준 `--trials 2000 --seed 1254` 실행 시:
+  - 빈도 제곱합 `459,616` (`p_mc ≈ 0.628`, `mc_se ≈ 0.011`)
+  - 최대 빈도 `122` (`p_mc ≈ 0.484`, `mc_se ≈ 0.011`)
+  - 최대-최소 차이 `38` (`p_mc ≈ 0.733`, `mc_se ≈ 0.010`)
+  - `physics_identified = false`
+- 세 탐색 지표 모두 균등 비복원 추출 모의 분포와 큰 차이를 보이지 않아 **관측된 빈도 편차만으로 지속적 번호 편향을 뒷받침하기 어렵습니다.** 또한 `physics_identified=false`는 당첨번호 기록만으로 실제 추첨기의 기류·난류를 유일하게 역추정할 수 없음을 의미합니다.
 
 ## Vercel 배포
 GitHub 저장소에 푸시한 뒤 Vercel에서 연결하면 별도 빌드 설정 없이 바로 배포됩니다. (`/api/lotto` 서버리스 함수로 다중 공식 엔드포인트 조회 지원)

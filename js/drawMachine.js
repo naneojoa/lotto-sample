@@ -131,7 +131,7 @@ export class DrawStateMachine {
       this.physics.blowerPower = Math.max(0, this.physics.blowerPower - dt * 0.5);
     }
 
-    this.physics.stepFixed(dt, (ball) => this.handleBallExtracted(ball));
+    this.physics.step(dt, (ball) => this.handleBallExtracted(ball));
   }
 
   handleBallExtracted(ball) {

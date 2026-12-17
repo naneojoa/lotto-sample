@@ -47,6 +47,7 @@ const machine = new DrawStateMachine(physics, audio, {
 });
 
 let officialSnapshot = null;
+let precomputedAudit = null;
 let simHistory = loadSimHistory();
 let currentAnalysis = analyzeDataset([]);
 
@@ -214,6 +215,7 @@ function renderAnalytics() {
   document.getElementById('stat-avg-consec').textContent =
     currentAnalysis.totalRounds > 0 ? `${currentAnalysis.avgConsecutive.toFixed(2)}쌍` : '-';
 
+  renderBiasAuditBox(startRound, endRound);
   renderCandidateSets();
   renderHotCold();
   renderFreqChart();
@@ -221,11 +223,50 @@ function renderAnalytics() {
   renderOfficialHistory();
 }
 
+function renderBiasAuditBox(startRound, endRound) {
+  const box = document.getElementById('bias-audit-box');
+  if (!box) return;
+
+  const matchesHash =
+    precomputedAudit &&
+    officialSnapshot?.sha256 &&
+    officialSnapshot.sha256 === precomputedAudit.records_sha256;
+  const matchesRange =
+    startRound === 500 &&
+    endRound === 1254 &&
+    currentAnalysis.totalRounds === 755 &&
+    currentAnalysis.isComplete;
+
+  if (!matchesHash || !matchesRange) {
+    box.innerHTML =
+      '<strong>사전 편향 감사:</strong> 현재 선택된 범위 또는 업로드 데이터는 사전 감사 해시·기준 범위(500~1254회 755건)와 일치하지 않아 이전 결과를 재사용하지 않습니다. (브라우저 내 반복 실험 미실행)';
+    return;
+  }
+
+  const t = precomputedAudit.exploratory_tests;
+  box.innerHTML = `<strong>사전 편향 감사 (Monte Carlo ${precomputedAudit.trials}회, seed=${precomputedAudit.seed}):</strong>
+    제곱합 <code>${t.sum_squared_counts.observed.toLocaleString()}</code> (p≈${t.sum_squared_counts.p_mc.toFixed(3)}) ·
+    최대 <code>${t.maximum.observed}</code> (p≈${t.maximum.p_mc.toFixed(3)}) ·
+    차이 <code>${t.range.observed}</code> (p≈${t.range.p_mc.toFixed(3)}) ·
+    <code>physics_identified=${precomputedAudit.physics_identified}</code> —
+    관측 빈도만으로 지속적 번호 편향이나 물리 기류 역추정을 입증할 수 없습니다.`;
+}
+
 function renderCandidateSets() {
   const container = document.getElementById('optimal-list');
   const failBox = document.getElementById('optimal-failures');
-  const mode = document.getElementById('gen-mode').value;
-  const useBalanceFilter = document.getElementById('gen-filter').checked;
+  const modeSelect = document.getElementById('gen-mode');
+  const filterCheckbox = document.getElementById('gen-filter');
+  const rawMode = modeSelect.value;
+
+  const isBaseline = rawMode === 'uniform_baseline';
+  filterCheckbox.disabled = isBaseline;
+  if (isBaseline) {
+    filterCheckbox.checked = false;
+  }
+
+  const mode = isBaseline ? 'uniform' : rawMode;
+  const useBalanceFilter = isBaseline ? false : filterCheckbox.checked;
 
   container.innerHTML = '';
   failBox.hidden = true;
@@ -521,7 +562,13 @@ renderMachineState({
 });
 renderSimHistory(simHistory);
 
-loadOfficialSnapshot().then((snap) => {
+Promise.all([
+  loadOfficialSnapshot(),
+  fetch('./data/bias_audit_summary.json', { cache: 'no-store' })
+    .then((r) => (r.ok ? r.json() : null))
+    .catch(() => null),
+]).then(([snap, audit]) => {
   officialSnapshot = snap;
+  precomputedAudit = audit;
   renderAnalytics();
 });
