@@ -49,7 +49,12 @@ assert.equal(dupTest.sets.length, 1);
 assert.equal(dupTest.failures.length, 4);
 
 // 4. 3D Physics zero initial overlap + fixed-timestep stability
-const phys = new LottoPhysicsEngine(() => 0.5);
+let seed = 12345;
+const seededRng = () => {
+  seed = (seed * 1664525 + 1013904223) >>> 0;
+  return seed / 4294967296;
+};
+const phys = new LottoPhysicsEngine(seededRng);
 for (let i = 0; i < phys.balls.length; i++) {
   for (let j = i + 1; j < phys.balls.length; j++) {
     const a = phys.balls[i];
