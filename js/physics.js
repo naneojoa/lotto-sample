@@ -61,8 +61,8 @@ export class LottoPhysicsEngine {
     this.params = {
       temperatureC: 22.0,     // °C
       pressureHpa: 1013.25,   // hPa
-      blowerSpeedMs: 18.5,    // m/s
-      turbulenceGain: 1.0,    // OU sigma multiplier
+      blowerSpeedMs: 19.5,    // m/s (calibrated baseline)
+      turbulenceGain: 1.3,    // OU sigma multiplier (calibrated baseline)
     };
 
     this.telemetry = {
