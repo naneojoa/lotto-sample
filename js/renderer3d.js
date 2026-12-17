@@ -282,7 +282,7 @@ export class Lotto3DRenderer {
       if (!mesh) continue;
       mesh.visible = true;
       mesh.position.set(b.x, b.y, b.z);
-      if (b.status === 'ACTIVE') {
+      if (b.status === 'IN_CHAMBER' || b.status === 'PRE_DROP') {
         mesh.rotation.x += b.wx * dtVisual;
         mesh.rotation.y += b.wy * dtVisual;
         mesh.rotation.z += b.wz * dtVisual;

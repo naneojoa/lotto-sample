@@ -19,7 +19,7 @@
  */
 
 export const BALL_RADIUS_M = 0.0213;    // +10% vs previous 0.019375 m (D = 42.6 mm)
-export const BALL_MASS_KG = 0.0027;     // Model assumption (~2.7 g)
+export const BALL_MASS_KG = 0.004;      // Real lotto ball mass (~4 g)
 export const DRUM_RADIUS_M = 0.256;     // D = 512 mm -> 45-ball volume fraction ≈ 2.60%
 export const TUBE_RADIUS_M = 0.028;     // Inner diameter 56 mm (> 42.6 mm ball)
 export const TUBE_SOCKET_R = DRUM_RADIUS_M - 0.015; // 0.241 m (top socket radius from drum center)
@@ -31,8 +31,8 @@ export const TUBE_TOP_Y = 0.47;
 export const RACK_SPACING_M = 0.048;    // > 2 * BALL_RADIUS_M (0.0426 m) -> zero overlap
 
 export const MAGNUS_COEFF = 0.25;       // Uncalibrated approximation
-export const RESTITUTION = 0.86;
-export const WALL_RESTITUTION = 0.82;
+export const RESTITUTION = 0.80;        // Ball-ball rigid-body restitution (0.75~0.85)
+export const WALL_RESTITUTION = 0.78;   // Ball-drum rigid-body restitution (0.75~0.85)
 export const GRAVITY = 9.81;            // m/s^2 (+y is up, gravity acts in -y)
 export const GAMMA_AIR = 1.4;
 export const R_AIR = 287.05;            // J/(kg*K)
@@ -153,7 +153,7 @@ export class LottoPhysicsEngine {
         inDrum: false,
         inTube: false,
         extracted: false,
-        status: 'ACTIVE', // 'ACTIVE' | 'CAPTURED' | 'ON_RAIL'
+        status: 'PRE_DROP', // 'PRE_DROP' | 'IN_CHAMBER' | 'CAPTURED' | 'ON_RAIL'
         railSlot: -1,
         ouVelX: 0,
         ouVelY: 0,
@@ -240,7 +240,7 @@ export class LottoPhysicsEngine {
       const dist = Math.hypot(dx, dy, dz);
       const suctionRange = 0.34 + Math.min(0.24, this.suctionTimer * 0.05);
       if (dist < suctionRange && dist > 1e-5) {
-        const pull = (1 - dist / suctionRange) * (28 + Math.min(24, this.suctionTimer * 5.0));
+        const pull = (1 - dist / suctionRange) * (34 + Math.min(28, this.suctionTimer * 6.0));
         vx += (dx / dist) * pull;
         vy += (dy / dist) * pull;
         vz += (dz / dist) * pull;
@@ -248,6 +248,57 @@ export class LottoPhysicsEngine {
     }
 
     return { vx, vy, vz };
+  }
+
+  /**
+   * Integrated Thermodynamics + Aerodynamics + Dynamics force calculation for IN_CHAMBER balls.
+   * F_total = F_drag + F_magnus + F_gravity_buoyancy
+   */
+  computeChamberForces(b, rho, mu, dt, ballArea, ballVol, ballDiameter) {
+    const air = this.getAirVelocityMs(b.x, b.y, b.z, this.time);
+
+    // Exact 3D Gaussian Ornstein-Uhlenbeck turbulence discretization
+    const tau = 0.14;
+    const sigmaTurb = 2.8 * this.blowerPower * this.params.turbulenceGain;
+    const decay = Math.exp(-dt / tau);
+    const ouStd = sigmaTurb * Math.sqrt(1 - Math.exp((-2 * dt) / tau));
+    b.ouVelX = decay * b.ouVelX + ouStd * gaussianRandom(this.rng);
+    b.ouVelY = decay * b.ouVelY + ouStd * gaussianRandom(this.rng);
+    b.ouVelZ = decay * b.ouVelZ + ouStd * gaussianRandom(this.rng);
+
+    const ux = air.vx + b.ouVelX;
+    const uy = air.vy + b.ouVelY;
+    const uz = air.vz + b.ouVelZ;
+
+    const wx = ux - b.vx;
+    const wy = uy - b.vy;
+    const wz = uz - b.vz;
+    const wMag = Math.hypot(wx, wy, wz);
+
+    // 1. Aerodynamic Drag Force: Fd = 0.5 * rho * Cd(Re_p) * A * |w| * w
+    const reP = (rho * wMag * ballDiameter) / mu;
+    const cd = sphereDragCoeff(reP);
+    const dragFactor = wMag > 1e-6 ? 0.5 * rho * cd * ballArea * wMag : 0;
+    const fDragX = dragFactor * wx;
+    const fDragY = dragFactor * wy;
+    const fDragZ = dragFactor * wz;
+
+    // 2. Magnus Effect (Lift from spin): Fm = Cm * rho * r^3 * (omega x w)
+    const magnusFactor = MAGNUS_COEFF * rho * Math.pow(BALL_RADIUS_M, 3);
+    const fMagX = magnusFactor * (b.wy * wz - b.wz * wy);
+    const fMagY = magnusFactor * (b.wz * wx - b.wx * wz);
+    const fMagZ = magnusFactor * (b.wx * wy - b.wy * wx);
+
+    // 3. Buoyancy-corrected Gravity (-y): Fg = -(m - rho * V) * g
+    const fGravY = -(BALL_MASS_KG - rho * ballVol) * GRAVITY;
+
+    return {
+      fx: fDragX + fMagX,
+      fy: fDragY + fMagY + fGravY,
+      fz: fDragZ + fMagZ,
+      airSpeed: Math.hypot(ux, uy, uz),
+      ouEnergy: b.ouVelX * b.ouVelX + b.ouVelY * b.ouVelY + b.ouVelZ * b.ouVelZ,
+    };
   }
 
   step(dt, onBallExtracted) {
@@ -345,7 +396,7 @@ export class LottoPhysicsEngine {
       }
 
       // Pre-drop rack
-      if (!b.inDrum) {
+      if (b.status === 'PRE_DROP') {
         if (!this.gateOpen) continue;
         b.vy -= GRAVITY * dt;
         b.x += b.vx * dt;
@@ -369,54 +420,23 @@ export class LottoPhysicsEngine {
         const dist = Math.hypot(b.x, b.y, b.z);
         if (dist < DRUM_RADIUS_M - BALL_RADIUS_M - 0.005 && b.y < DRUM_RADIUS_M - 0.025) {
           b.inDrum = true;
+          b.status = 'IN_CHAMBER';
         }
         continue;
       }
 
-      // Inside 3D mixing drum
-      const air = this.getAirVelocityMs(b.x, b.y, b.z, this.time);
-
-      // Exact 3D Gaussian Ornstein-Uhlenbeck turbulence discretization
-      const tau = 0.14;
-      const sigmaTurb = 2.6 * this.blowerPower * this.params.turbulenceGain;
-      const decay = Math.exp(-dt / tau);
-      const ouStd = sigmaTurb * Math.sqrt(1 - Math.exp((-2 * dt) / tau));
-      b.ouVelX = decay * b.ouVelX + ouStd * gaussianRandom(this.rng);
-      b.ouVelY = decay * b.ouVelY + ouStd * gaussianRandom(this.rng);
-      b.ouVelZ = decay * b.ouVelZ + ouStd * gaussianRandom(this.rng);
-
-      const ux = air.vx + b.ouVelX;
-      const uy = air.vy + b.ouVelY;
-      const uz = air.vz + b.ouVelZ;
-      maxAirSpeed = Math.max(maxAirSpeed, Math.hypot(ux, uy, uz));
-      ouEnergySum += b.ouVelX * b.ouVelX + b.ouVelY * b.ouVelY + b.ouVelZ * b.ouVelZ;
+      // IN_CHAMBER: apply integrated Thermodynamics + Aerodynamics + Dynamics
+      const { fx, fy, fz, airSpeed, ouEnergy } = this.computeChamberForces(
+        b, rho, mu, dt, ballArea, ballVol, ballDiameter
+      );
+      maxAirSpeed = Math.max(maxAirSpeed, airSpeed);
+      ouEnergySum += ouEnergy;
       activeCount++;
 
-      const wx = ux - b.vx;
-      const wy = uy - b.vy;
-      const wz = uz - b.vz;
-      const wMag = Math.hypot(wx, wy, wz);
-
-      // 1. Schiller-Naumann Sphere Drag
-      const reP = (rho * wMag * ballDiameter) / mu;
-      const cd = sphereDragCoeff(reP);
-      const dragFactor = wMag > 1e-6 ? 0.5 * rho * cd * ballArea * wMag : 0;
-      const fDragX = dragFactor * wx;
-      const fDragY = dragFactor * wy;
-      const fDragZ = dragFactor * wz;
-
-      // 2. 3D Magnus Lift ~ Cm * rho * r^3 * (omega x w)
-      const magnusFactor = MAGNUS_COEFF * rho * Math.pow(BALL_RADIUS_M, 3);
-      const fMagX = magnusFactor * (b.wy * wz - b.wz * wy);
-      const fMagY = magnusFactor * (b.wz * wx - b.wx * wz);
-      const fMagZ = magnusFactor * (b.wx * wy - b.wy * wx);
-
-      // 3. Buoyancy-corrected Gravity (-y)
-      const fGravY = -(BALL_MASS_KG - rho * ballVol) * GRAVITY;
-
-      b.vx += ((fDragX + fMagX) / BALL_MASS_KG) * dt;
-      b.vy += ((fDragY + fMagY + fGravY) / BALL_MASS_KG) * dt;
-      b.vz += ((fDragZ + fMagZ) / BALL_MASS_KG) * dt;
+      // F = m * a -> dv = (F / m) * dt
+      b.vx += (fx / BALL_MASS_KG) * dt;
+      b.vy += (fy / BALL_MASS_KG) * dt;
+      b.vz += (fz / BALL_MASS_KG) * dt;
 
       const spinDecay = Math.exp(-2.4 * dt);
       b.wx *= spinDecay;
