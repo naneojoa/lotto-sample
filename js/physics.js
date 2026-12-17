@@ -22,7 +22,7 @@ export const BALL_RADIUS_M = 0.0213;    // +10% vs previous 0.019375 m (D = 42.6
 export const BALL_MASS_KG = 0.0027;     // Model assumption (~2.7 g)
 export const DRUM_RADIUS_M = 0.256;     // D = 512 mm -> 45-ball volume fraction ≈ 2.60%
 export const TUBE_RADIUS_M = 0.028;     // Inner diameter 56 mm (> 42.6 mm ball)
-export const TUBE_MOUTH_Y = DRUM_RADIUS_M - 0.012; // 0.244 m
+export const TUBE_MOUTH_Y = DRUM_RADIUS_M - BALL_RADIUS_M * 1.4; // ~0.226 m (protrudes into top dome)
 export const TUBE_TOP_Y = 0.47;         // Top of extraction tube (m)
 export const RACK_SPACING_M = 0.048;    // > 2 * BALL_RADIUS_M (0.0426 m) -> zero overlap
 
@@ -162,21 +162,21 @@ export class LottoPhysicsEngine {
     const vMax = this.params.blowerSpeedMs * this.blowerPower;
 
     // 1. Central upward blower jet from bottom (y = -DRUM_RADIUS_M)
-    const jetWidth = 0.085;
+    const jetWidth = 0.115;
     const jetProfile = Math.exp(-(rHoriz * rHoriz) / (2 * jetWidth * jetWidth));
     const heightNorm = (y + DRUM_RADIUS_M) / (2 * DRUM_RADIUS_M);
-    let vy = vMax * jetProfile * (1.15 - 0.55 * heightNorm);
+    let vy = vMax * jetProfile * (1.35 - 0.35 * heightNorm);
 
-    // 2. Toroidal recirculation: outward at top, downward along outer wall, inward at bottom
+    // 2. Toroidal recirculation: gentle downward return near outer wall
     const radialNorm = Math.min(1, rHoriz / DRUM_RADIUS_M);
-    const outerFactor = Math.max(0, (rHoriz - 0.06) / (DRUM_RADIUS_M - 0.06));
-    vy -= vMax * 0.46 * outerFactor;
+    const outerFactor = Math.max(0, (rHoriz - 0.09) / (DRUM_RADIUS_M - 0.09));
+    vy -= vMax * 0.22 * outerFactor;
 
     let vr = 0;
     if (y < -0.04) {
       vr = -vMax * 0.50 * ((-y - 0.04) / DRUM_RADIUS_M);
-    } else if (y > 0.04) {
-      vr = vMax * 0.32 * ((y - 0.04) / DRUM_RADIUS_M);
+    } else if (y > 0.04 && (!this.valveOpen || y < 0.13)) {
+      vr = vMax * 0.26 * ((y - 0.04) / DRUM_RADIUS_M);
     }
 
     let vx = 0;
@@ -184,8 +184,9 @@ export class LottoPhysicsEngine {
     if (rHoriz > 1e-5) {
       const rx = x / rHoriz;
       const rz = z / rHoriz;
-      // Azimuthal swirl around Y axis for realistic 3D mixing
-      const swirl = vMax * 0.35 * (0.3 + 0.7 * radialNorm);
+      // Azimuthal swirl around Y axis (tapers near open top suction so balls can center into tube)
+      const swirlDamp = this.valveOpen && y > 0.06 ? 0.15 : 1.0;
+      const swirl = vMax * 0.22 * (0.3 + 0.7 * radialNorm) * swirlDamp;
       vx = vr * rx - swirl * rz;
       vz = vr * rz + swirl * rx;
     }
@@ -196,15 +197,15 @@ export class LottoPhysicsEngine {
     vz += eddy * Math.cos(x * 16 - t * 3.9);
     vy += eddy * 0.5 * Math.sin((x + z) * 14 + t * 4.5);
 
-    // 4. Top extraction tube suction when valve is open
+    // 4. Top extraction tube suction when valve is open (exceeds ~8.1 m/s terminal velocity)
     if (this.valveOpen) {
       const dx = -x;
-      const dy = TUBE_MOUTH_Y + 0.015 - y;
+      const dy = TUBE_MOUTH_Y + 0.03 - y;
       const dz = -z;
       const dist = Math.hypot(dx, dy, dz);
-      const suctionRange = 0.14 + Math.min(0.14, this.suctionTimer * 0.035);
+      const suctionRange = 0.42 + Math.min(0.20, this.suctionTimer * 0.05);
       if (dist < suctionRange && dist > 1e-5) {
-        const pull = (1 - dist / suctionRange) * (10 + Math.min(12, this.suctionTimer * 2.5));
+        const pull = (1 - dist / suctionRange) * (26 + Math.min(24, this.suctionTimer * 5.0));
         vx += (dx / dist) * pull;
         vy += (dy / dist) * pull;
         vz += (dz / dist) * pull;
@@ -341,9 +342,9 @@ export class LottoPhysicsEngine {
       const rHoriz = Math.hypot(b.x, b.z);
       if (
         this.valveOpen &&
-        rHoriz < TUBE_RADIUS_M - BALL_RADIUS_M * 0.15 &&
-        b.y > TUBE_MOUTH_Y - 0.01 &&
-        b.vy > -0.08
+        rHoriz < TUBE_RADIUS_M &&
+        b.y > TUBE_MOUTH_Y - 0.015 &&
+        b.vy > -0.25
       ) {
         const anyInTube = this.balls.some((other) => other.inTube);
         if (!anyInTube) {

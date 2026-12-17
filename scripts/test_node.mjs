@@ -61,12 +61,17 @@ for (let i = 0; i < phys.balls.length; i++) {
 
 const sm = new DrawStateMachine(phys, null);
 sm.start();
-for (let k = 0; k < 600; k++) {
+// Simulate up to 90 seconds (10800 fixed steps at 120Hz) until COMPLETED
+for (let k = 0; k < 10800 && sm.phase !== 'COMPLETED'; k++) {
   sm.update(FIXED_DT);
 }
 for (const b of phys.balls) {
   assert.ok(Number.isFinite(b.x) && Number.isFinite(b.y) && Number.isFinite(b.z));
   assert.ok(Number.isFinite(b.vx) && Number.isFinite(b.vy) && Number.isFinite(b.vz));
 }
+assert.equal(sm.phase, 'COMPLETED', `Expected COMPLETED, got ${sm.phase} (main=${sm.mainNumbers.length})`);
+assert.equal(sm.mainNumbers.length, 6);
+assert.ok(sm.bonusNumber >= 1 && sm.bonusNumber <= 45);
+console.log(`[PASS] Full 3D draw completed in ${sm.simElapsed.toFixed(2)}s: [${sm.mainNumbers.join(', ')}] + ${sm.bonusNumber}`);
 
 console.log('[PASS] Node.js ESM tests passed: range switching (755/500), uniform 5-game, duplicate failure, 3D rack & physics stability.');
