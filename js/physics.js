@@ -33,6 +33,9 @@ export const RACK_SPACING_M = 0.048;    // > 2 * BALL_RADIUS_M (0.0426 m) -> zer
 export const MAGNUS_COEFF = 0.25;       // Uncalibrated approximation
 export const RESTITUTION = 0.80;        // Ball-ball rigid-body restitution (0.75~0.85)
 export const WALL_RESTITUTION = 0.78;   // Ball-drum rigid-body restitution (0.75~0.85)
+export const SUB_STEPS = 4;             // Sub-steps per fixed step to prevent tunneling
+export const PENETRATION_SLOP = 0.0005; // 0.5 mm slop to prevent bottom jittering
+export const CORRECTION_PERCENT = 0.8;  // Positional correction factor (80%)
 export const GRAVITY = 9.81;            // m/s^2 (+y is up, gravity acts in -y)
 export const GAMMA_AIR = 1.4;
 export const R_AIR = 287.05;            // J/(kg*K)
@@ -364,179 +367,189 @@ export class LottoPhysicsEngine {
     }
     this.tubeMouthY = this.getTubeTipPosition(this.tubeAngleRad).y;
 
-    this.time += dt;
+    const subDt = dt / SUB_STEPS;
     let maxAirSpeed = 0;
     let ouEnergySum = 0;
     let activeCount = 0;
 
-    for (const b of this.balls) {
-      // CAPTURED ball follows swing tube tip (excluded from gravity/air/collisions)
-      if (b.status === 'CAPTURED') {
-        const tip = this.getTubeTipPosition(this.tubeAngleRad);
-        b.x = tip.x;
-        b.y = tip.y;
-        b.z = tip.z;
-        b.vx = 0;
-        b.vy = 0;
-        b.vz = 0;
-        continue;
+    for (let s = 0; s < SUB_STEPS; s++) {
+      this.time += subDt;
+      if (s === SUB_STEPS - 1) {
+        maxAirSpeed = 0;
+        ouEnergySum = 0;
+        activeCount = 0;
       }
 
-      // ON_RAIL ball glides smoothly to its sorted display slot on external sloped rail
-      if (b.status === 'ON_RAIL') {
-        const target = this.getRailTargetPosition(b.railSlot);
-        const lerp = Math.min(1, dt * 6.5);
-        b.x += (target.x - b.x) * lerp;
-        b.y += (target.y - b.y) * lerp;
-        b.z += (target.z - b.z) * lerp;
-        b.vx = 0;
-        b.vy = 0;
-        b.vz = 0;
-        continue;
+      // 1) External forces & position integration
+      for (const b of this.balls) {
+        if (b.status === 'CAPTURED') {
+          const tip = this.getTubeTipPosition(this.tubeAngleRad);
+          b.x = tip.x;
+          b.y = tip.y;
+          b.z = tip.z;
+          b.vx = 0;
+          b.vy = 0;
+          b.vz = 0;
+          continue;
+        }
+
+        if (b.status === 'ON_RAIL') {
+          const target = this.getRailTargetPosition(b.railSlot);
+          const lerp = Math.min(1, subDt * 6.5);
+          b.x += (target.x - b.x) * lerp;
+          b.y += (target.y - b.y) * lerp;
+          b.z += (target.z - b.z) * lerp;
+          b.vx = 0;
+          b.vy = 0;
+          b.vz = 0;
+          continue;
+        }
+
+        if (b.status === 'PRE_DROP') {
+          if (!this.gateOpen) continue;
+          b.vy -= GRAVITY * subDt;
+          b.x += b.vx * subDt;
+          b.y += b.vy * subDt;
+          b.z += b.vz * subDt;
+
+          if (b.y > DRUM_RADIUS_M - 0.03) {
+            const rHoriz = Math.hypot(b.x, b.z);
+            const maxR = Math.max(0.055, 0.14 - (b.y - DRUM_RADIUS_M) * 0.45);
+            if (rHoriz > maxR && rHoriz > 1e-5) {
+              const nx = b.x / rHoriz;
+              const nz = b.z / rHoriz;
+              b.x = nx * maxR;
+              b.z = nz * maxR;
+              b.vx *= -0.4;
+              b.vz *= -0.4;
+            }
+          }
+
+          const dist = Math.hypot(b.x, b.y, b.z);
+          if (dist < DRUM_RADIUS_M - BALL_RADIUS_M - 0.005 && b.y < DRUM_RADIUS_M - 0.025) {
+            b.inDrum = true;
+            b.status = 'IN_CHAMBER';
+          }
+          continue;
+        }
+
+        const { fx, fy, fz, airSpeed, ouEnergy } = this.computeChamberForces(
+          b, rho, mu, subDt, ballArea, ballVol, ballDiameter
+        );
+        if (s === SUB_STEPS - 1) {
+          maxAirSpeed = Math.max(maxAirSpeed, airSpeed);
+          ouEnergySum += ouEnergy;
+          activeCount++;
+        }
+
+        b.vx += (fx / BALL_MASS_KG) * subDt;
+        b.vy += (fy / BALL_MASS_KG) * subDt;
+        b.vz += (fz / BALL_MASS_KG) * subDt;
+
+        const spinDecay = Math.exp(-2.4 * subDt);
+        b.wx *= spinDecay;
+        b.wy *= spinDecay;
+        b.wz *= spinDecay;
+
+        b.x += b.vx * subDt;
+        b.y += b.vy * subDt;
+        b.z += b.vz * subDt;
+
+        // Capture into top socket during SEEKING
+        const rHoriz = Math.hypot(b.x, b.z);
+        if (
+          this.tubeState === 'SEEKING' &&
+          !this.capturedBall &&
+          rHoriz < TUBE_RADIUS_M &&
+          b.y > TUBE_SOCKET_R - 0.032 &&
+          b.vy > -0.35
+        ) {
+          b.status = 'CAPTURED';
+          b.inTube = true;
+          this.capturedBall = b;
+          this.valveOpen = false;
+          this.tubeState = 'HOLDING';
+          this.tubeStateTimer = 0;
+          this.suctionTimer = 0;
+        }
       }
 
-      // Pre-drop rack
-      if (b.status === 'PRE_DROP') {
-        if (!this.gateOpen) continue;
-        b.vy -= GRAVITY * dt;
-        b.x += b.vx * dt;
-        b.y += b.vy * dt;
-        b.z += b.vz * dt;
+      // 2) Ball-to-ball rigid body collisions (identical-mass impulse + Slop/Percent positional correction)
+      const minDist = BALL_RADIUS_M * 2;
+      const minDistSq = minDist * minDist;
+      for (let i = 0; i < this.balls.length; i++) {
+        const a = this.balls[i];
+        if (a.status === 'CAPTURED' || a.status === 'ON_RAIL' || (a.status === 'PRE_DROP' && !this.gateOpen)) continue;
 
-        // Funnel guide into top opening
-        if (b.y > DRUM_RADIUS_M - 0.03) {
-          const rHoriz = Math.hypot(b.x, b.z);
-          const maxR = Math.max(0.055, 0.14 - (b.y - DRUM_RADIUS_M) * 0.45);
-          if (rHoriz > maxR && rHoriz > 1e-5) {
-            const nx = b.x / rHoriz;
-            const nz = b.z / rHoriz;
-            b.x = nx * maxR;
-            b.z = nz * maxR;
-            b.vx *= -0.4;
-            b.vz *= -0.4;
+        for (let j = i + 1; j < this.balls.length; j++) {
+          const b = this.balls[j];
+          if (b.status === 'CAPTURED' || b.status === 'ON_RAIL' || (b.status === 'PRE_DROP' && !this.gateOpen)) continue;
+
+          const dx = b.x - a.x;
+          const dy = b.y - a.y;
+          const dz = b.z - a.z;
+          const distSq = dx * dx + dy * dy + dz * dz;
+
+          if (distSq < minDistSq && distSq > 1e-10) {
+            const dist = Math.sqrt(distSq);
+            const nx = dx / dist;
+            const ny = dy / dist;
+            const nz = dz / dist;
+
+            const pen = Math.max(0, minDist - dist - PENETRATION_SLOP);
+            if (pen > 0) {
+              const corr = pen * CORRECTION_PERCENT * 0.5;
+              a.x -= nx * corr;
+              a.y -= ny * corr;
+              a.z -= nz * corr;
+              b.x += nx * corr;
+              b.y += ny * corr;
+              b.z += nz * corr;
+            }
+
+            const rvx = b.vx - a.vx;
+            const rvy = b.vy - a.vy;
+            const rvz = b.vz - a.vz;
+            const vn = rvx * nx + rvy * ny + rvz * nz;
+
+            if (vn < 0) {
+              const dv = -0.5 * (1 + RESTITUTION) * vn;
+              a.vx -= dv * nx;
+              a.vy -= dv * ny;
+              a.vz -= dv * nz;
+              b.vx += dv * nx;
+              b.vy += dv * ny;
+              b.vz += dv * nz;
+            }
           }
         }
-
-        const dist = Math.hypot(b.x, b.y, b.z);
-        if (dist < DRUM_RADIUS_M - BALL_RADIUS_M - 0.005 && b.y < DRUM_RADIUS_M - 0.025) {
-          b.inDrum = true;
-          b.status = 'IN_CHAMBER';
-        }
-        continue;
       }
 
-      // IN_CHAMBER: apply integrated Thermodynamics + Aerodynamics + Dynamics
-      const { fx, fy, fz, airSpeed, ouEnergy } = this.computeChamberForces(
-        b, rho, mu, dt, ballArea, ballVol, ballDiameter
-      );
-      maxAirSpeed = Math.max(maxAirSpeed, airSpeed);
-      ouEnergySum += ouEnergy;
-      activeCount++;
-
-      // F = m * a -> dv = (F / m) * dt
-      b.vx += (fx / BALL_MASS_KG) * dt;
-      b.vy += (fy / BALL_MASS_KG) * dt;
-      b.vz += (fz / BALL_MASS_KG) * dt;
-
-      const spinDecay = Math.exp(-2.4 * dt);
-      b.wx *= spinDecay;
-      b.wy *= spinDecay;
-      b.wz *= spinDecay;
-
-      b.x += b.vx * dt;
-      b.y += b.vy * dt;
-      b.z += b.vz * dt;
-
-      // Capture into top socket during SEEKING
-      const rHoriz = Math.hypot(b.x, b.z);
-      if (
-        this.tubeState === 'SEEKING' &&
-        !this.capturedBall &&
-        rHoriz < TUBE_RADIUS_M &&
-        b.y > TUBE_SOCKET_R - 0.032 &&
-        b.vy > -0.35
-      ) {
-        b.status = 'CAPTURED';
-        b.inTube = true;
-        this.capturedBall = b;
-        this.valveOpen = false;
-        this.tubeState = 'HOLDING';
-        this.tubeStateTimer = 0;
-        this.suctionTimer = 0;
-        continue;
-      }
-
-      // 3D Spherical drum wall collision
-      const dist = Math.hypot(b.x, b.y, b.z);
+      // 3) Drum wall clamping & collision AFTER ball-ball resolution so pushed balls stay inside dome
       const maxDist = DRUM_RADIUS_M - BALL_RADIUS_M;
-      if (dist > maxDist && dist > 1e-6) {
-        const nx = b.x / dist;
-        const ny = b.y / dist;
-        const nz = b.z / dist;
-        b.x = nx * maxDist;
-        b.y = ny * maxDist;
-        b.z = nz * maxDist;
+      for (const b of this.balls) {
+        if (b.status !== 'IN_CHAMBER') continue;
+        const dist = Math.hypot(b.x, b.y, b.z);
+        if (dist > maxDist && dist > 1e-6) {
+          const nx = b.x / dist;
+          const ny = b.y / dist;
+          const nz = b.z / dist;
+          b.x = nx * maxDist;
+          b.y = ny * maxDist;
+          b.z = nz * maxDist;
 
-        const vn = b.vx * nx + b.vy * ny + b.vz * nz;
-        if (vn > 0) {
-          b.vx -= (1 + WALL_RESTITUTION) * vn * nx;
-          b.vy -= (1 + WALL_RESTITUTION) * vn * ny;
-          b.vz -= (1 + WALL_RESTITUTION) * vn * nz;
+          const vn = b.vx * nx + b.vy * ny + b.vz * nz;
+          if (vn > 0) {
+            b.vx -= (1 + WALL_RESTITUTION) * vn * nx;
+            b.vy -= (1 + WALL_RESTITUTION) * vn * ny;
+            b.vz -= (1 + WALL_RESTITUTION) * vn * nz;
 
-          // Tangential velocity -> 3D spin coupling (n x v_t / r)
-          const vtx = b.vx - vn * nx;
-          const vty = b.vy - vn * ny;
-          const vtz = b.vz - vn * nz;
-          b.wx += ((ny * vtz - nz * vty) / BALL_RADIUS_M) * 0.1;
-          b.wy += ((nz * vtx - nx * vtz) / BALL_RADIUS_M) * 0.1;
-          b.wz += ((nx * vty - ny * vtx) / BALL_RADIUS_M) * 0.1;
-        }
-      }
-    }
-
-    // 3D Sphere-to-sphere rigid body collisions
-    const minDist = BALL_RADIUS_M * 2;
-    const minDistSq = minDist * minDist;
-    for (let i = 0; i < this.balls.length; i++) {
-      const a = this.balls[i];
-      if (a.extracted || a.inTube || (!a.inDrum && !this.gateOpen)) continue;
-
-      for (let j = i + 1; j < this.balls.length; j++) {
-        const b = this.balls[j];
-        if (b.extracted || b.inTube || (!b.inDrum && !this.gateOpen)) continue;
-
-        const dx = b.x - a.x;
-        const dy = b.y - a.y;
-        const dz = b.z - a.z;
-        const distSq = dx * dx + dy * dy + dz * dz;
-
-        if (distSq < minDistSq && distSq > 1e-10) {
-          const dist = Math.sqrt(distSq);
-          const nx = dx / dist;
-          const ny = dy / dist;
-          const nz = dz / dist;
-          const overlap = (minDist - dist) * 0.5;
-
-          a.x -= nx * overlap;
-          a.y -= ny * overlap;
-          a.z -= nz * overlap;
-          b.x += nx * overlap;
-          b.y += ny * overlap;
-          b.z += nz * overlap;
-
-          const rvx = b.vx - a.vx;
-          const rvy = b.vy - a.vy;
-          const rvz = b.vz - a.vz;
-          const vn = rvx * nx + rvy * ny + rvz * nz;
-
-          if (vn < 0) {
-            const jImp = -0.5 * (1 + RESTITUTION) * vn;
-            a.vx -= jImp * nx;
-            a.vy -= jImp * ny;
-            a.vz -= jImp * nz;
-            b.vx += jImp * nx;
-            b.vy += jImp * ny;
-            b.vz += jImp * nz;
+            const vtx = b.vx - vn * nx;
+            const vty = b.vy - vn * ny;
+            const vtz = b.vz - vn * nz;
+            b.wx += ((ny * vtz - nz * vty) / BALL_RADIUS_M) * 0.1;
+            b.wy += ((nz * vtx - nx * vtz) / BALL_RADIUS_M) * 0.1;
+            b.wz += ((nx * vty - ny * vtx) / BALL_RADIUS_M) * 0.1;
           }
         }
       }
