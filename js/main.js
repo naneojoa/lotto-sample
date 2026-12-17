@@ -72,15 +72,7 @@ function renderMachineState(state) {
     phaseDot.classList.add('active');
   }
 
-  const tubeLabels = {
-    IDLE: '추첨관: 상단 대기 (닫힘)',
-    LOWERING: '추첨관: 포획 구역 하강 중',
-    SUCTION: '추첨관: 흡입 포획 중',
-    CAPTURED_TRAVEL: '추첨관: 포획 공 상승 · 관 복귀 중',
-    RAISING: '추첨관: 상단 대기 위치 복귀 중',
-  };
-  valveBadge.textContent = tubeLabels[physics.tubeState] || '추첨관: 대기';
-  valveBadge.className = `valve-badge ${physics.tubeState === 'SUCTION' ? 'open' : 'closed'}`;
+  updateTubeBadge();
 
   btnStart.disabled =
     state.phase !== DRAW_PHASES.IDLE && state.phase !== DRAW_PHASES.COMPLETED;
@@ -123,15 +115,20 @@ function updateTelemetryHUD() {
   hudTurb.textContent = `${(t.turbulenceIntensity3D * 100).toFixed(1)}%`;
   hudSpeed.textContent = `${t.avgBallSpeedMs.toFixed(2)} m/s`;
 
+  updateTubeBadge();
+}
+
+function updateTubeBadge() {
   const tubeLabels = {
-    IDLE: '추첨관: 상단 대기 (닫힘)',
-    LOWERING: '추첨관: 포획 구역 하강 중',
-    SUCTION: '추첨관: 흡입 포획 중',
-    CAPTURED_TRAVEL: '추첨관: 포획 공 상승 · 관 복귀 중',
-    RAISING: '추첨관: 상단 대기 위치 복귀 중',
+    IDLE: '스윙관: 정점 대기 (0°)',
+    SEEKING: '스윙관: 상단 흡입 포집 중 (0°)',
+    HOLDING: '스윙관: 번호 확인 정지 (1.5s)',
+    SWINGING_OUT: '스윙관: 측면 배출구 회전 (→ -55°)',
+    EJECTING: '스윙관: 외부 레일 투하 중',
+    RETURNING: '스윙관: 정점 복귀 중 (→ 0°)',
   };
-  valveBadge.textContent = tubeLabels[physics.tubeState] || '추첨관: 대기';
-  valveBadge.className = `valve-badge ${physics.tubeState === 'SUCTION' ? 'open' : 'closed'}`;
+  valveBadge.textContent = tubeLabels[physics.tubeState] || '스윙관: 대기';
+  valveBadge.className = `valve-badge ${physics.tubeState === 'SEEKING' ? 'open' : 'closed'}`;
 }
 
 let lastTs = performance.now();

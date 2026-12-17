@@ -4,7 +4,7 @@ import {
   BALL_RADIUS_M,
   DRUM_RADIUS_M,
   TUBE_RADIUS_M,
-  TUBE_MOUTH_Y,
+  TUBE_SOCKET_R,
   TUBE_TOP_Y,
   getBallColor,
 } from './physics.js';
@@ -133,22 +133,25 @@ export class Lotto3DRenderer {
     const vertRing = new THREE.Mesh(new THREE.TorusGeometry(DRUM_RADIUS_M + 0.002, 0.0025, 12, 64), ringMat);
     this.scene.add(vertRing);
 
-    // 2. Top Retractable Extraction Tube
-    this.tubeHeight = TUBE_TOP_Y - TUBE_MOUTH_Y + 0.04;
+    // 2. Swingable Top Extraction Tube (pivots around drum center 0 -> -55 deg)
+    this.swingPivot = new THREE.Group();
+    this.scene.add(this.swingPivot);
+
+    this.tubeHeight = TUBE_TOP_Y - TUBE_SOCKET_R + 0.04;
     const tubeGeo = new THREE.CylinderGeometry(TUBE_RADIUS_M, TUBE_RADIUS_M, this.tubeHeight, 24, 1, true);
     const tubeMat = new THREE.MeshPhysicalMaterial({
       color: '#e2e8f0',
       transparent: true,
-      opacity: 0.18,
+      opacity: 0.22,
       roughness: 0.1,
       depthWrite: false,
       side: THREE.DoubleSide,
     });
     this.tubeMesh = new THREE.Mesh(tubeGeo, tubeMat);
-    this.tubeMesh.position.set(0, TUBE_MOUTH_Y + this.tubeHeight / 2 - 0.01, 0);
-    this.scene.add(this.tubeMesh);
+    this.tubeMesh.position.set(0, TUBE_SOCKET_R + this.tubeHeight / 2 - 0.01, 0);
+    this.swingPivot.add(this.tubeMesh);
 
-    // Valve indicator ring at tube mouth
+    // Valve indicator ring at tube socket tip
     this.valveMat = new THREE.MeshStandardMaterial({
       color: '#ef4444',
       emissive: '#ef4444',
@@ -156,8 +159,15 @@ export class Lotto3DRenderer {
     });
     this.valveRing = new THREE.Mesh(new THREE.TorusGeometry(TUBE_RADIUS_M + 0.003, 0.004, 10, 32), this.valveMat);
     this.valveRing.rotation.x = Math.PI / 2;
-    this.valveRing.position.set(0, TUBE_MOUTH_Y, 0);
-    this.scene.add(this.valveRing);
+    this.valveRing.position.set(0, TUBE_SOCKET_R, 0);
+    this.swingPivot.add(this.valveRing);
+
+    // External sloped display rail on the right side for ON_RAIL balls (1~6 + bonus)
+    const railMat = new THREE.MeshStandardMaterial({ color: '#475569', metalness: 0.6, roughness: 0.35 });
+    const railMesh = new THREE.Mesh(new THREE.BoxGeometry(0.38, 0.008, 0.036), railMat);
+    railMesh.position.set(0.39, -0.075, 0.02);
+    railMesh.rotation.z = -0.25;
+    this.scene.add(railMesh);
 
     // 3. Bottom Air Blower Nozzle
     const nozzleGeo = new THREE.CylinderGeometry(0.036, 0.056, 0.055, 24);
@@ -236,15 +246,14 @@ export class Lotto3DRenderer {
   render(physics, dtVisual = 1 / 60) {
     this.ensureBallMeshes(physics.balls);
 
-    // Update retractable tube position, valve indicator color, gate, nozzle, and airflow
+    // Update swing-tube angle, valve indicator color, gate, nozzle, and airflow
     this.gateMesh.visible = !physics.gateOpen;
-    this.valveRing.position.y = physics.tubeMouthY;
-    this.tubeMesh.position.y = physics.tubeMouthY + this.tubeHeight / 2 - 0.01;
+    this.swingPivot.rotation.z = physics.tubeAngleRad;
 
-    if (physics.tubeState === 'SUCTION') {
+    if (physics.tubeState === 'SEEKING') {
       this.valveMat.color.set('#22c55e');
       this.valveMat.emissive.set('#22c55e');
-    } else if (physics.tubeState === 'LOWERING' || physics.tubeState === 'RAISING') {
+    } else if (physics.tubeState === 'HOLDING' || physics.tubeState === 'SWINGING_OUT' || physics.tubeState === 'EJECTING' || physics.tubeState === 'RETURNING') {
       this.valveMat.color.set('#f59e0b');
       this.valveMat.emissive.set('#f59e0b');
     } else {
@@ -267,17 +276,17 @@ export class Lotto3DRenderer {
       this.airPoints.rotation.y += dtVisual * 1.5 * physics.blowerPower;
     }
 
-    // Update 45 ball meshes
+    // Update 45 ball meshes (keep CAPTURED & ON_RAIL balls visible!)
     for (const b of physics.balls) {
       const mesh = this.ballMeshes.get(b.num);
       if (!mesh) continue;
-      mesh.visible = !b.extracted;
-      if (b.extracted) continue;
-
+      mesh.visible = true;
       mesh.position.set(b.x, b.y, b.z);
-      mesh.rotation.x += b.wx * dtVisual;
-      mesh.rotation.y += b.wy * dtVisual;
-      mesh.rotation.z += b.wz * dtVisual;
+      if (b.status === 'ACTIVE') {
+        mesh.rotation.x += b.wx * dtVisual;
+        mesh.rotation.y += b.wy * dtVisual;
+        mesh.rotation.z += b.wz * dtVisual;
+      }
     }
 
     this.controls.update();
