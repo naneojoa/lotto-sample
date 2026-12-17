@@ -133,9 +133,9 @@ export class Lotto3DRenderer {
     const vertRing = new THREE.Mesh(new THREE.TorusGeometry(DRUM_RADIUS_M + 0.002, 0.0025, 12, 64), ringMat);
     this.scene.add(vertRing);
 
-    // 2. Top Extraction Tube
-    const tubeHeight = TUBE_TOP_Y - TUBE_MOUTH_Y + 0.04;
-    const tubeGeo = new THREE.CylinderGeometry(TUBE_RADIUS_M, TUBE_RADIUS_M, tubeHeight, 24, 1, true);
+    // 2. Top Retractable Extraction Tube
+    this.tubeHeight = TUBE_TOP_Y - TUBE_MOUTH_Y + 0.04;
+    const tubeGeo = new THREE.CylinderGeometry(TUBE_RADIUS_M, TUBE_RADIUS_M, this.tubeHeight, 24, 1, true);
     const tubeMat = new THREE.MeshPhysicalMaterial({
       color: '#e2e8f0',
       transparent: true,
@@ -144,9 +144,9 @@ export class Lotto3DRenderer {
       depthWrite: false,
       side: THREE.DoubleSide,
     });
-    const tubeMesh = new THREE.Mesh(tubeGeo, tubeMat);
-    tubeMesh.position.set(0, TUBE_MOUTH_Y + tubeHeight / 2 - 0.01, 0);
-    this.scene.add(tubeMesh);
+    this.tubeMesh = new THREE.Mesh(tubeGeo, tubeMat);
+    this.tubeMesh.position.set(0, TUBE_MOUTH_Y + this.tubeHeight / 2 - 0.01, 0);
+    this.scene.add(this.tubeMesh);
 
     // Valve indicator ring at tube mouth
     this.valveMat = new THREE.MeshStandardMaterial({
@@ -154,10 +154,10 @@ export class Lotto3DRenderer {
       emissive: '#ef4444',
       emissiveIntensity: 0.6,
     });
-    const valveRing = new THREE.Mesh(new THREE.TorusGeometry(TUBE_RADIUS_M + 0.003, 0.004, 10, 32), this.valveMat);
-    valveRing.rotation.x = Math.PI / 2;
-    valveRing.position.set(0, TUBE_MOUTH_Y, 0);
-    this.scene.add(valveRing);
+    this.valveRing = new THREE.Mesh(new THREE.TorusGeometry(TUBE_RADIUS_M + 0.003, 0.004, 10, 32), this.valveMat);
+    this.valveRing.rotation.x = Math.PI / 2;
+    this.valveRing.position.set(0, TUBE_MOUTH_Y, 0);
+    this.scene.add(this.valveRing);
 
     // 3. Bottom Air Blower Nozzle
     const nozzleGeo = new THREE.CylinderGeometry(0.036, 0.056, 0.055, 24);
@@ -236,11 +236,17 @@ export class Lotto3DRenderer {
   render(physics, dtVisual = 1 / 60) {
     this.ensureBallMeshes(physics.balls);
 
-    // Update valve, gate, nozzle, and airflow particles
+    // Update retractable tube position, valve indicator color, gate, nozzle, and airflow
     this.gateMesh.visible = !physics.gateOpen;
-    if (physics.valveOpen) {
+    this.valveRing.position.y = physics.tubeMouthY;
+    this.tubeMesh.position.y = physics.tubeMouthY + this.tubeHeight / 2 - 0.01;
+
+    if (physics.tubeState === 'SUCTION') {
       this.valveMat.color.set('#22c55e');
       this.valveMat.emissive.set('#22c55e');
+    } else if (physics.tubeState === 'LOWERING' || physics.tubeState === 'RAISING') {
+      this.valveMat.color.set('#f59e0b');
+      this.valveMat.emissive.set('#f59e0b');
     } else {
       this.valveMat.color.set('#ef4444');
       this.valveMat.emissive.set('#ef4444');

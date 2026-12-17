@@ -22,7 +22,9 @@ export const BALL_RADIUS_M = 0.0213;    // +10% vs previous 0.019375 m (D = 42.6
 export const BALL_MASS_KG = 0.0027;     // Model assumption (~2.7 g)
 export const DRUM_RADIUS_M = 0.256;     // D = 512 mm -> 45-ball volume fraction ≈ 2.60%
 export const TUBE_RADIUS_M = 0.028;     // Inner diameter 56 mm (> 42.6 mm ball)
-export const TUBE_MOUTH_Y = DRUM_RADIUS_M - BALL_RADIUS_M * 1.4; // ~0.226 m (protrudes into top dome)
+export const TUBE_IDLE_Y = DRUM_RADIUS_M - 0.004;   // 0.252 m (top standby position)
+export const TUBE_CAPTURE_Y = 0.155;                // 0.155 m (lowered capture position)
+export const TUBE_MOUTH_Y = TUBE_CAPTURE_Y;
 export const TUBE_TOP_Y = 0.47;         // Top of extraction tube (m)
 export const RACK_SPACING_M = 0.048;    // > 2 * BALL_RADIUS_M (0.0426 m) -> zero overlap
 
@@ -80,6 +82,8 @@ export class LottoPhysicsEngine {
     this.time = 0;
     this.gateOpen = false;
     this.valveOpen = false;
+    this.tubeState = 'IDLE'; // 'IDLE' | 'LOWERING' | 'SUCTION' | 'CAPTURED_TRAVEL' | 'RAISING'
+    this.tubeMouthY = TUBE_IDLE_Y;
     this.blowerPower = 0;
     this.suctionTimer = 0;
 
@@ -91,6 +95,8 @@ export class LottoPhysicsEngine {
     this.extractedBalls = [];
     this.gateOpen = false;
     this.valveOpen = false;
+    this.tubeState = 'IDLE';
+    this.tubeMouthY = TUBE_IDLE_Y;
     this.blowerPower = 0;
     this.suctionTimer = 0;
 
@@ -196,15 +202,15 @@ export class LottoPhysicsEngine {
     vz += eddy * Math.cos(x * 16 - t * 3.9);
     vy += eddy * 1.15 * Math.sin((x + z) * 14 + t * 4.5);
 
-    // 4. Top extraction tube suction when valve is open (exceeds ~8.1 m/s terminal velocity)
-    if (this.valveOpen) {
+    // 4. Top extraction tube suction only when tube has lowered into SUCTION state
+    if (this.tubeState === 'SUCTION') {
       const dx = -x;
-      const dy = TUBE_MOUTH_Y + 0.03 - y;
+      const dy = this.tubeMouthY + 0.02 - y;
       const dz = -z;
       const dist = Math.hypot(dx, dy, dz);
-      const suctionRange = 0.42 + Math.min(0.20, this.suctionTimer * 0.05);
+      const suctionRange = 0.30 + Math.min(0.22, this.suctionTimer * 0.05);
       if (dist < suctionRange && dist > 1e-5) {
-        const pull = (1 - dist / suctionRange) * (26 + Math.min(24, this.suctionTimer * 5.0));
+        const pull = (1 - dist / suctionRange) * (24 + Math.min(24, this.suctionTimer * 5.0));
         vx += (dx / dist) * pull;
         vy += (dy / dist) * pull;
         vz += (dz / dist) * pull;
@@ -220,8 +226,30 @@ export class LottoPhysicsEngine {
     const ballVol = (4 / 3) * Math.PI * Math.pow(BALL_RADIUS_M, 3);
     const ballDiameter = 2 * BALL_RADIUS_M;
 
-    if (this.valveOpen) {
+    // Update retractable extraction tube state machine:
+    // IDLE -> LOWERING -> SUCTION -> CAPTURED_TRAVEL / RAISING -> IDLE
+    const tubeSpeed = 0.24; // m/s smooth interpolation
+    if (this.valveOpen && this.tubeState === 'IDLE') {
+      this.tubeState = 'LOWERING';
+    }
+    if (this.tubeState === 'LOWERING') {
+      this.tubeMouthY = Math.max(TUBE_CAPTURE_Y, this.tubeMouthY - tubeSpeed * dt);
+      if (this.tubeMouthY <= TUBE_CAPTURE_Y + 1e-4) {
+        this.tubeMouthY = TUBE_CAPTURE_Y;
+        this.tubeState = 'SUCTION';
+        this.suctionTimer = 0;
+      }
+    } else if (this.tubeState === 'SUCTION') {
       this.suctionTimer += dt;
+    } else if (this.tubeState === 'CAPTURED_TRAVEL' || this.tubeState === 'RAISING') {
+      this.tubeMouthY = Math.min(TUBE_IDLE_Y, this.tubeMouthY + tubeSpeed * dt);
+      const anyInTube = this.balls.some((other) => other.inTube);
+      if (!anyInTube && this.tubeMouthY >= TUBE_IDLE_Y - 1e-4) {
+        this.tubeMouthY = TUBE_IDLE_Y;
+        this.tubeState = 'IDLE';
+      } else if (!anyInTube && this.tubeState === 'CAPTURED_TRAVEL') {
+        this.tubeState = 'RAISING';
+      }
     } else {
       this.suctionTimer = 0;
     }
@@ -234,11 +262,11 @@ export class LottoPhysicsEngine {
     for (const b of this.balls) {
       if (b.extracted) continue;
 
-      // Captured in top extraction tube -> pneumatic lift (+y)
+      // Captured in top extraction tube -> disable free physics & accelerate along centerline (+y)
       if (b.inTube) {
-        b.vx = -b.x * 14;
-        b.vz = -b.z * 14;
-        b.vy = 0.55; // steady 0.55 m/s upward lift
+        b.vx = -b.x * 16;
+        b.vz = -b.z * 16;
+        b.vy = Math.min(1.45, Math.max(0.42, b.vy + 2.8 * dt));
         b.x += b.vx * dt;
         b.y += b.vy * dt;
         b.z += b.vz * dt;
@@ -247,7 +275,6 @@ export class LottoPhysicsEngine {
           b.extracted = true;
           b.inTube = false;
           this.extractedBalls.push(b);
-          this.valveOpen = false;
           this.suctionTimer = 0;
           if (onBallExtracted) onBallExtracted(b);
         }
@@ -337,17 +364,21 @@ export class LottoPhysicsEngine {
       b.y += b.vy * dt;
       b.z += b.vz * dt;
 
-      // Capture into top extraction tube if valve is open
+      // Capture into lowered extraction tube mouth during SUCTION
       const rHoriz = Math.hypot(b.x, b.z);
       if (
-        this.valveOpen &&
+        this.tubeState === 'SUCTION' &&
         rHoriz < TUBE_RADIUS_M &&
-        b.y > TUBE_MOUTH_Y - 0.015 &&
-        b.vy > -0.25
+        Math.abs(b.y - this.tubeMouthY) < 0.028 &&
+        b.vy > -0.35
       ) {
         const anyInTube = this.balls.some((other) => other.inTube);
         if (!anyInTube) {
           b.inTube = true;
+          b.vy = 0.42;
+          this.valveOpen = false;
+          this.tubeState = 'CAPTURED_TRAVEL';
+          this.suctionTimer = 0;
           continue;
         }
       }
